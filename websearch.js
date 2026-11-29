@@ -143,49 +143,65 @@ function parseDdgHtml(html) {
   return items;
 }
 
-// Brand / company names cause Bing's Chinese endpoint to show an "entity
-// panel" (official site + stock quote + encyclopedia) instead of real articles.
-// Strip them from "latest X" questions so the search is about the CATEGORY.
-const BRAND_RE = /(英伟达|nvidia|geforce|amd|英特尔|intel|苹果|apple|华为|huawei|小米|xiaomi|三星|samsung|微软|microsoft|谷歌|google|百度|阿里|腾讯|特斯拉|tesla|比亚迪|联想|lenovo|戴尔|dell|惠普|hp)/gi;
-// Generic nouns that are not real search categories — if stripping leaves only
-// one of these, keep the original wording instead of searching "版本 天梯图".
-const WEAK_CATEGORY = /^(版本|型号|价格|怎么样|是什么| news |信息|情况|问题|区别)$/i;
+// Turn a conversational question into several concrete keyword queries.
+// Design rules learned from real Bing-cn behaviour:
+//   * NEVER strip brand words blindly — "英伟达" is exactly what disambiguates
+//     "显卡" from generic content. (The old code produced "的消费级显卡 天梯图",
+//     which Bing split into "消费" and returned economy-policy articles.)
+//   * Strip Chinese sentence particles like 的/了/吗 so keywords stay clean.
+//   * Avoid stuffing "天梯图" into every query — that template drags in news
+//     portals. Use several DIFFERENT angles instead and let relevance filter pick.
+//   * Drop pure question words but keep the actual subject nouns intact.
+const STOP_TAIL = /(是什么|什么意思|是怎么样的|怎么样|如何|多少钱|多少钱一个|多少|什么时候|有哪些|哪个|哪款|吗|呢|[?？。！!])+$/;
+const LEAD_POLITE = /^(请问|帮我|告诉(我|一下)?|我想知道|麻烦你?|那个|我想问|问一下)/;
 
-// Turn a conversational question into keyword queries that actually retrieve
-// substantive pages. "英伟达最新显卡是什么" -> "显卡 天梯图 2026", which hits
-// real ranking articles instead of NVIDIA's home page + stock quote.
-function rewriteQuery(q) {
-  const original = String(q || '').trim();
-  let s = original
-    .replace(/^(请问|帮我|告诉(我|一下)?|我想知道|麻烦你?|那个)/, '')
-    .replace(/(是什么|什么意思|是怎么样的|怎么样|如何|多少钱|多少|什么时候|有哪些|吗|呢|[?？。])$/, '')
+function normalizeKeywords(q) {
+  return String(q || '')
+    .replace(LEAD_POLITE, '')
+    .replace(STOP_TAIL, '')
+    // Remove standalone 的/了 that dangle after a brand or modifier.
+    .replace(/([\u4e00-\u9fa5])的(?=[\u4e00-\u9fa5A-Za-z])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!s) s = original;
+}
+
+// Known product categories. A clean "category + year" query returns far better
+// Bing results than the full sentence, which triggers entity panels / news.
+const CATEGORY_RE = /(显卡|手机|电脑|笔记本|cpu|处理器|芯片|相机|耳机|电视|平板|机器人|软件|大模型|汽车|固态硬盘|内存|显示器|键盘|鼠标)/i;
+// Words that drag Bing into news / entity mode — strip them from data queries.
+const NOISE_RE = /(最新的?|新品|最好|推荐的?|性价比|哪个|哪款|有哪些|怎么样|是什么|现在|目前|今年|消息)/g;
+
+function rewriteQuery(q) {
+  const original = String(q || '').trim();
+  const s = normalizeKeywords(original) || original;
   const variants = [];
+  const push = (v) => {
+    const t = String(v || '').replace(/\s+/g, ' ').trim();
+    if (t && variants.indexOf(t) === -1) variants.push(t);
+  };
 
-  // Split "英伟达 最新 显卡" into brand / intent / category.
-  const m = s.match(/^([\u4e00-\u9fa5A-Za-z ]{1,12}?)\s*(最新|最好|推荐|排行|排名|性价比|哪个|哪款|newest|latest|best)\s*([\u4e00-\u9fa5A-Za-z0-9 ]{1,20})$/i);
-  let category = m ? m[3].trim() : s.replace(BRAND_RE, '').trim();
-  // "Python 最新版本" => category "版本" is too generic; fall back to full query.
-  if (WEAK_CATEGORY.test(category)) {
-    category = m ? (m[1].trim() + m[3].trim()) : s;
-  }
-  if (category && category.length >= 2) {
-    // The category-only "天梯图" query is the one that finds real content.
-    variants.push(category + ' 天梯图 ' + CURRENT_YEAR);
-    variants.push(category + ' 排行 评测 ' + CURRENT_YEAR);
-    // Keep a brand-less "series" query for product-generation questions.
-    variants.push(category + ' 系列 型号 参数 ' + CURRENT_YEAR);
-  }
-  // Also try the original words + year (but with brand stripped).
-  const stripped = s.replace(BRAND_RE, '').replace(/\s+/g, ' ').trim();
-  if (stripped && stripped !== s && !/\b20\d{2}\b/.test(stripped)) {
-    variants.push(stripped + ' ' + CURRENT_YEAR);
-  }
+  const yearMatch = s.match(/\b(19|20)\d{2}\b/);
+  const year = yearMatch ? yearMatch[0] : CURRENT_YEAR;
+  const recency = /(最新|最好|推荐|排行|排名|性价比|新品|哪个|哪款|newest|latest|best|发布|上市)/i.test(s);
+  const catMatch = s.match(CATEGORY_RE);
 
-  const out = [original];
-  for (const v of variants) if (v && !out.includes(v)) out.push(v);
+  push(original);
+
+  if (catMatch) {
+    const cat = catMatch[0];
+    // Core query with filler removed, brand kept: "英伟达 消费级显卡 2026"
+    const core = s.replace(NOISE_RE, ' ').replace(/\s+/g, ' ').trim();
+    if (core) push(core + (yearMatch ? '' : ' ' + year));
+    // Highest-yield query verified on cn.bing.com: pure category + year + 排行.
+    push(cat + ' ' + year + ' 排行');
+    if (recency) push(cat + ' 型号 参数 ' + year);
+  } else if (recency) {
+    push(s + ' ' + year);
+  }
+  if (s !== original) push(s);
+
+  const out = [];
+  for (const v of variants) if (v && out.indexOf(v) === -1) out.push(v);
   return out.slice(0, 4);
 }
 
@@ -199,12 +215,53 @@ function scoreResult(r) {
   const snip = r.snippet || '';
   const text = snip + ' ' + r.title;
   // Off-topic results are the main reason answers look "stupid": stock quotes,
-  // driver download pages and board bios are NOT product-model information.
-  if (/(股价|股票|财报|行情|走势|东方财富|雪球|董事会|驱动程序|驱动下载| geforce 驱动)/i.test(text)) sc -= 4;
+  // driver download pages, board bios and GOVERNMENT POLICY articles are NOT
+  // product-model information. Economy/policy pages used to outrank "显卡"
+  // results because Bing split "消费级显卡" into "消费".
+  if (/(股价|股票|财报|行情|走势|东方财富|雪球|董事会|驱动程序|驱动下载|geforce 驱动)/i.test(text)) sc -= 6;
+  if (/(十五五|扩大消费|提振消费|国办|国务院|发改委|财政部|央行|宏观经济|政策解读|居民消费|消费市场)/i.test(text)) sc -= 6;
+  // Brand navigation pages (official home / driver / ZOL listing) look relevant
+  // but carry no actual answer. Demote them below real articles.
+  if (/(人工智能计算领域的领导者|geforce 官网|geforce 显卡|全球领袖|world leader|显卡报价及图片大全|zol\.com\.cn|中关村在线|驱动下载中心|图形处理器|图像处理)/i.test(text)) sc -= 3;
+  if (/nvidia\.com|intel\.com|amd\.com|microsoft\.com|apple\.com/i.test(r.url)) sc -= 3;
   if (snip.length > 60) sc += 2;                            // real content
   if (/\d{4}|\d{3,}/.test(snip)) sc += 1;                   // dates / model numbers
+  // Substantive data pages deserve the top slots.
+  if (/(天梯图|性能排行|性能测试|评测|对比|新增|更新|20\d{2}年)/i.test(text)) sc += 3;
   if (/(评测|排行|天梯|发布|报价|参数|对比|型号|系列|202\d)/i.test(text)) sc += 2;
   return sc;
+}
+
+// Relevance gate: a result must share at least one MEANINGFUL keyword with the
+// question. Stops "消费级显卡" queries from returning pure "十五五规划" pages.
+// Number/brand-only tokens are ignored so they cannot create false matches.
+const GENERIC_TOKENS = /^(最新|新品|最好|推荐|排行|排名|性价比|哪个|哪款|发布|上市|是什么|怎么样|如何|多少|时候|哪些|现在|目前|今年|查询|介绍|消息|信息|情况|请问|帮我|\d+(年|月|日|系列|代)?|[a-z]{1,2})$/i;
+function questionKeywords(q) {
+  const clean = normalizeKeywords(q)
+    .replace(/(英伟达|nvidia|geforce)/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+  const out = [];
+  // Chinese: split into 2-char shingles (显卡 -> 显卡, 消费级 -> 消费/费级).
+  const cn = clean.match(/[\u4e00-\u9fa5]+/g) || [];
+  for (const seg of cn) {
+    if (seg.length <= 2) out.push(seg);
+    else for (let i = 0; i < seg.length - 1; i++) {
+      const sh = seg.slice(i, i + 2);
+      if (!GENERIC_TOKENS.test(sh)) out.push(sh);
+    }
+  }
+  // Latin words (rtx, 5090, windows...) are strong signals.
+  for (const w of (clean.match(/[a-z0-9][a-z0-9.+-]{1,}/gi) || [])) {
+    if (!GENERIC_TOKENS.test(w)) out.push(w.toLowerCase());
+  }
+  return Array.from(new Set(out)).filter(Boolean);
+}
+function isRelevant(r, keywords) {
+  if (!keywords.length) return true;
+  const text = ((r.title || '') + ' ' + (r.snippet || '')).toLowerCase();
+  let hits = 0;
+  for (const k of keywords) if (text.indexOf(k.toLowerCase()) !== -1) hits++;
+  return hits >= 1;
 }
 
 // Search Bing. Returns { ok, results, source, error }.
@@ -257,11 +314,16 @@ async function searchWeb(query, opts = {}) {
   }
 
   if (!all.length) return { ok: false, results: [], error: lastErr || '搜索失败' };
-  all.sort((a, b) => scoreResult(b) - scoreResult(a));
-  // Drop brand home pages, stock quotes and encyclopedia stubs entirely —
-  // feeding them to the model is what produced nonsense "40 series" answers.
-  const good = all.filter((r) => scoreResult(r) > 0);
-  const picked = (good.length >= 2 ? good : all).slice(0, maxResults);
+  // Discard pages that share no meaningful keyword with the question. This is
+  // the hard gate that removes "十五五规划 / 扩大消费" from a "显卡" question.
+  const keywords = questionKeywords(q);
+  const relevant = all.filter((r) => isRelevant(r, keywords));
+  const pool = relevant.length ? relevant : all;   // never return empty on a false gate
+  pool.sort((a, b) => scoreResult(b) - scoreResult(a));
+  // Drop brand home pages, stock quotes, policy articles and encyclopedia stubs.
+  // Feeding those to the model is what produced nonsense "40 series" answers.
+  const good = pool.filter((r) => scoreResult(r) > 0);
+  const picked = (good.length >= 2 ? good : pool).slice(0, maxResults);
   return { ok: true, results: picked, source: usedSource, query: q };
 }
 
