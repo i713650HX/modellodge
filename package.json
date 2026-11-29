@@ -1,6 +1,6 @@
 {
   "name": "modellodge",
-  "version": "2.5.3",
+  "version": "2.5.4",
   "description": "ModelLodge 本地模型管理器 — 下载、管理、显存适配与校验",
   "main": "main.js",
   "author": "ModelLodge Team",
