@@ -2821,21 +2821,14 @@ function attachSearchSources(bubble, results) {
     a.href = s.url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
-    a.textContent = '[' + (i + 1) + '] ' + (s.title || s.url);
-    a.title = s.url;
+    const rawTitle = s.title || s.url;
+    a.textContent = '[' + (i + 1) + '] ' + (rawTitle.length > 34 ? rawTitle.slice(0, 34) + '…' : rawTitle);
+    a.title = rawTitle + '\n' + s.url;
     a.addEventListener('click', (ev) => {
       ev.preventDefault();
       if (ML.openExternal) ML.openExternal(s.url);
     });
     box.appendChild(a);
-    // Show the retrieved snippet so the user can see the real evidence even
-    // if a small local model fails to summarise it well.
-    if (s.snippet) {
-      const snip = document.createElement('div');
-      snip.className = 'chat-source-snippet';
-      snip.textContent = s.snippet.length > 130 ? s.snippet.slice(0, 130) + '…' : s.snippet;
-      box.appendChild(snip);
-    }
   });
   bubble.parentElement.appendChild(box);
 }
@@ -3017,9 +3010,14 @@ async function executeToolCall(call, searchEnabled) {
       const lines = sr.results.slice(0, 6).map((s, i) =>
         '[' + (i + 1) + '] ' + (s.title || s.url) + '\n' + (s.snippet || '') + '\n' + s.url
       );
-      const history = '【工具结果：联网搜索】\n查询：' + call.query + '\n'
+      const history = '【工具结果：联网搜索 · 已自动检索】\n查询：' + call.query + '\n'
         + lines.join('\n')
-        + '\n请只依据以上真实结果回答，不要编造。结果不足就说没有找到明确答案。';
+        + '\n\n回答规则（必须遵守）：'
+        + '\n1. 直接依据上面的资料回答用户问题，给出具体结论、型号、数字或事实，并用 [编号] 标注来源。'
+        + '\n2. 即使资料不完整，也要先把资料里明确提到的信息整理出来告诉用户——不要一上来就说"没找到"或"建议访问官网"。'
+        + '\n3. 只有资料真的完全没有相关信息时，才说没有找到，并指出缺的是什么。'
+        + '\n4. 涉及最新产品/版本时以资料为准，不要用你记忆里的旧信息覆盖它。'
+        + '\n5. 不要编造资料里没有的型号、参数或数字。';
       return { ok: true, result: '找到 ' + sr.results.length + ' 条结果', history, results: sr.results };
     } catch (e) {
       return { ok: false, result: '搜索失败：' + e.message, history: '' };
