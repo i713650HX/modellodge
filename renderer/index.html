@@ -38,6 +38,9 @@
         <span>笔记</span>
       </button>
       <div class="rail-spacer"></div>
+      <button id="rail-feedback" class="rail-item rail-feedback" title="反馈 / Feedback" aria-label="反馈">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M20 12a7.5 7.5 0 0 1-7.5 7.5H8l-4 2.5V18A7.5 7.5 0 0 1 9 4h3.5A7.5 7.5 0 0 1 20 12z"/><path d="M8.5 11h7M8.5 14.5h4"/></svg>
+      </button>
       <button id="rail-settings" class="rail-item rail-settings" title="设置">
         <svg viewBox="0 0 24 24" class="nav-icon"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5v.2h-4v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3v-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3h4v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg>
       </button>
@@ -871,8 +874,9 @@
         </div>
         <div class="detail-section">
           <div class="detail-label">反馈与支持</div>
-          <div class="cmd-hint">遇到问题先「导出诊断包」（只含日志和非敏感配置，不含 Token），再带上去 GitHub 提 Issue，回复会快很多。</div>
+          <div class="cmd-hint">直接用「应用内反馈」写好问题、检查预览，再打开 GitHub Issue 草稿提交。需要更完整的日志时，可另外导出诊断包（只含日志和非敏感配置，不含 Token）。</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="feedback-open-btn" class="primary-btn small-btn">应用内反馈</button>
             <button id="feedback-issue-btn" class="secondary-btn">提交 Issue（GitHub）</button>
             <button id="feedback-guide-btn" class="secondary-btn">使用指南</button>
             <button id="feedback-diagnostics-btn" class="secondary-btn">导出诊断包</button>
@@ -921,6 +925,56 @@
       </div>
       <div class="modal-body">
         <div id="guide-content" class="licenses-content">加载中...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-app feedback window (POLISH v11) -->
+  <div id="feedback-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+    <div class="modal-box fb-box">
+      <div class="modal-header">
+        <h2 id="feedback-title" data-i18n="fb.title">反馈 ModelLodge</h2>
+        <button id="feedback-close" class="drawer-close" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body fb-body">
+        <div class="fb-privacy" data-i18n="fb.privacy">隐私：内容只在本机生成预览；点「打开草稿」只会在浏览器打开预填的 GitHub Issue，由你检查后自己提交。应用不会自动上传任何内容。</div>
+        <div class="fb-field">
+          <label data-i18n="fb.type">反馈类型</label>
+          <div id="fb-types" class="fb-types">
+            <button type="button" class="fb-type active" data-type="bug" data-i18n="fb.typeBug">问题 / Bug</button>
+            <button type="button" class="fb-type" data-type="idea" data-i18n="fb.typeIdea">功能建议</button>
+            <button type="button" class="fb-type" data-type="other" data-i18n="fb.typeOther">其他</button>
+          </div>
+        </div>
+        <div class="fb-field">
+          <label for="fb-title" data-i18n="fb.subject">一句话标题</label>
+          <input id="fb-title" class="detail-input" maxlength="120" data-i18n-ph="fb.subjectPh" placeholder="例如：下载到 90% 后提示失败" />
+        </div>
+        <div class="fb-field">
+          <label for="fb-detail" data-i18n="fb.detail">详细描述</label>
+          <textarea id="fb-detail" class="detail-textarea" rows="5" maxlength="4000" data-i18n-ph="fb.detailPh" placeholder="发生了什么？期望什么？错误提示是什么？"></textarea>
+        </div>
+        <div class="fb-field">
+          <label for="fb-steps" data-i18n="fb.steps">复现步骤（可选）</label>
+          <textarea id="fb-steps" class="detail-textarea" rows="3" maxlength="2000" data-i18n-ph="fb.stepsPh" placeholder="1. 打开某个页面&#10;2. 点击某个按钮&#10;3. 看到某个结果"></textarea>
+        </div>
+        <div class="fb-checks">
+          <label class="fb-check"><input type="checkbox" id="fb-env" checked /> <span data-i18n="fb.env">附带运行环境（版本 / 系统，不含路径、模型名、Token、对话）</span></label>
+          <label class="fb-check"><input type="checkbox" id="fb-crash" /> <span data-i18n="fb.crash">附带崩溃记录摘要（仅类型 / 时间，已脱敏）</span></label>
+        </div>
+        <div class="fb-preview-head">
+          <span data-i18n="fb.preview">预览（提交前可逐字检查）</span>
+          <button id="fb-refresh" type="button" class="secondary-btn small-btn" data-i18n="fb.refresh">刷新预览</button>
+        </div>
+        <pre id="fb-preview" class="fb-preview"></pre>
+        <div id="fb-status" class="cmd-hint"></div>
+      </div>
+      <div class="fb-footer">
+        <button id="fb-copy-btn" type="button" class="secondary-btn small-btn" data-i18n="fb.copy">复制内容</button>
+        <button id="fb-diag-btn" type="button" class="secondary-btn small-btn" data-i18n="fb.diag">导出诊断包</button>
+        <span class="fb-spacer"></span>
+        <button id="fb-cancel-btn" type="button" class="secondary-btn small-btn" data-i18n="fb.cancel">取消</button>
+        <button id="fb-submit-btn" type="button" class="primary-btn small-btn" data-i18n="fb.submit">打开 GitHub Issue 草稿</button>
       </div>
     </div>
   </div>
