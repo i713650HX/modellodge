@@ -74,7 +74,15 @@ function readValue(r, type, depth) {
     case 9: {
       const elemType = r.u32();
       const count = r.u64();
-      if (count > 100000) throw new Error('array too large');
+      // Modern vocabularies exceed 100k tokens (Llama 3 = 128256, Qwen2.5 =
+      // 152064). The old cap threw on tokenizer.ggml.tokens and the caller's
+      // `break` then lost every metadata key written after that array.
+      // Fixed-size elements are bounded by remaining bytes; strings are
+      // bounded by min 1 byte each. Anything beyond the head buffer aborts
+      // this one field, not the whole KV loop.
+      const fixedSize = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 }[elemType];
+      const minBytes = fixedSize ? count * fixedSize : count;
+      if (!Number.isFinite(minBytes) || minBytes > r.remaining()) throw new Error('array too large for metadata head');
       const out = [];
       for (let i = 0; i < count; i++) {
         out.push(readValue(r, elemType, depth + 1));
@@ -105,8 +113,9 @@ function parseGGUF(filePath) {
   try {
     fd = fs.openSync(filePath, 'r');
     const stat = fs.fstatSync(fd);
-    // Metadata is at the head. 2 MB covers virtually all GGUF models.
-    const readLen = Math.min(stat.size, 2 * 1024 * 1024);
+    // Metadata is at the head. 8 MB covers a 150k-token vocabulary plus all
+    // general.* keys; 2 MB cut off tokenizer arrays and lost later metadata.
+    const readLen = Math.min(stat.size, 8 * 1024 * 1024);
     const buf = Buffer.alloc(readLen);
     const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
     fs.closeSync(fd);
@@ -139,12 +148,18 @@ function parseGGUF(filePath) {
     const kv = {};
     for (let i = 0; i < kvCount; i++) {
       if (r.remaining() < 16) break;
-      const key = r.str();
-      const type = r.u32();
-      let value;
+      let key, type, value;
       try {
+        // A corrupt key length / type used to escape the inner catch and fail
+        // the WHOLE file, discarding every general.* field parsed so far.
+        // Treat it the same as a corrupt value: stop, keep what we have.
+        key = r.str();
+        type = r.u32();
         value = readValue(r, type, 0);
       } catch (err) {
+        // Stop at a malformed field — but with the raised cap/buffer above,
+        // normal 100k+ token vocabularies no longer reach this branch and
+        // general.* keys after the tokenizer array are preserved.
         break;
       }
       kv[key] = value;
