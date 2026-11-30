@@ -39,7 +39,18 @@ function agentFor(url) {
   return new HttpsProxyAgent(proxyUrl);
 }
 
-function httpGet(url, timeoutMs) {
+// Only the known search providers (and their regional subdomains) may be
+// followed on redirect. Without this, a hostile/compromised response could
+// steer the request into the user's LAN.
+function allowedSearchHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return false;
+  return h === 'bing.com' || h.endsWith('.bing.com') ||
+         h === 'duckduckgo.com' || h.endsWith('.duckduckgo.com');
+}
+
+function httpGet(url, timeoutMs, redirects) {
+  const hops = Number(redirects) || 0;
   return new Promise((resolve, reject) => {
     const lib = url.startsWith('https:') ? https : http;
     const req = lib.get(url, {
@@ -49,9 +60,12 @@ function httpGet(url, timeoutMs) {
       // Follow redirects (Bing sometimes 302s to a regional host).
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        const next = new URL(res.headers.location, url).toString();
+        if (hops >= 3) return reject(new Error('重定向次数过多'));
+        const u = new URL(res.headers.location, url);
+        if (!allowedSearchHost(u.hostname)) return reject(new Error('重定向目标不受信任'));
+        const next = u.toString();
         if (next === url) return reject(new Error('重定向循环'));
-        return resolve(httpGet(next, timeoutMs));
+        return resolve(httpGet(next, timeoutMs, hops + 1));
       }
       if (res.statusCode !== 200) {
         res.resume();
@@ -269,17 +283,24 @@ async function searchWeb(query, opts = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: false, results: [], error: '搜索词为空' };
   const timeout = opts.timeout || 10000;
+  // Global deadline: without it, 4 query variants × 3 sources × 10s ran
+  // serially for ~100s on a dead network and the UI had no cancel button.
+  const deadline = Date.now() + (opts.totalTimeout || 15000);
+  const remaining = () => Math.max(1, deadline - Date.now());
   const maxResults = opts.maxResults || 8;
   const queries = rewriteQuery(q);
   const all = [];
   const seen = new Set();
-  let lastErr = '', usedSource = '';
+  let lastErr = '', usedSource = '', consecutiveFails = 0;
 
   // Run EVERY query variant (original + rewrites) and merge their results.
   // Do not stop just because the first query returned brand home pages — the
   // rewritten keyword query is usually the one that finds real articles.
+  // Bail out early on a dead network or once the global deadline is reached.
   for (const queryText of queries) {
+    if (Date.now() >= deadline) { lastErr = lastErr || '搜索超时'; break; }
     for (const src of SOURCES) {
+      if (Date.now() >= deadline || consecutiveFails >= 3) break;
       let results = [];
       try {
         const isDdg = src.kind === 'ddg';
@@ -287,18 +308,20 @@ async function searchWeb(query, opts = {}) {
         const suffix = isDdg ? '' : '&setlang=zh-hans';
         const html = await httpGet(
           'https://' + src.host + searchPath + encodeURIComponent(queryText) + suffix,
-          isDdg ? Math.min(timeout, 6000) : timeout
+          Math.min(isDdg ? 6000 : timeout, remaining())
         );
         results = isDdg ? parseDdgHtml(html) : parseBingHtml(html);
         usedSource = src.host + (isDdg ? '/html' : '/web');
-        if (!results.length && !isDdg) {
+        if (!results.length && !isDdg && Date.now() < deadline) {
           // Bing layout changed or was blocked — RSS is the next best thing.
-          const xml = await httpGet('https://' + src.host + '/search?q=' + encodeURIComponent(queryText) + '&format=rss', timeout);
+          const xml = await httpGet('https://' + src.host + '/search?q=' + encodeURIComponent(queryText) + '&format=rss', Math.min(timeout, remaining()));
           results = parseRss(xml);
           usedSource = src.host + '/rss';
         }
+        consecutiveFails = 0;
       } catch (e) {
         lastErr = e.message || String(e);
+        consecutiveFails++;
         continue;
       }
       for (const r of results) {
