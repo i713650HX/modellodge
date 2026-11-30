@@ -784,11 +784,15 @@ document.querySelectorAll('.nav-item').forEach((item) => {
     document.querySelectorAll('.nav-item').forEach((n) => n.classList.remove('active'));
     item.classList.add('active');
     state.view = item.getAttribute('data-view');
+    // POLISH v9: let CSS switch the shell layout per view (icon rail in chat).
+    document.body.dataset.view = state.view;
     el.libraryView.classList.add('hidden');
     el.downloadView.classList.add('hidden');
     el.chatView.classList.add('hidden');
     const toolsView = document.getElementById('tools-view');
     if (toolsView) toolsView.classList.add('hidden');
+    const notesView = document.getElementById('notes-view');
+    if (notesView) notesView.classList.add('hidden');
     if (state.view === 'download') {
       el.downloadView.classList.remove('hidden');
     } else if (state.view === 'chat') {
@@ -799,12 +803,23 @@ document.querySelectorAll('.nav-item').forEach((item) => {
         toolsView.classList.remove('hidden');
         initToolsView();
       }
+    } else if (state.view === 'notes') {
+      if (notesView) {
+        notesView.classList.remove('hidden');
+        initNotesView();
+      }
     } else {
       el.libraryView.classList.remove('hidden');
       renderModels();
     }
   });
 });
+
+// POLISH v9 — Cherry-style icon rail: settings shortcut.
+(function () {
+  const b = document.getElementById('rail-settings');
+  if (b) b.addEventListener('click', () => { if (typeof openSettings === 'function') openSettings(); });
+})();
 
 document.getElementById('drawer-close').addEventListener('click', closeDrawer);
 el.drawerOverlay.addEventListener('click', closeDrawer);
@@ -844,9 +859,11 @@ document.getElementById('btn-save-note').addEventListener('click', async () => {
   if (!state.currentModel) return;
   const tags = el.detailTags.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
   const note = el.detailNote.value.trim();
-  const ok = await ML.saveNote(state.currentModel.path, { tags, note });
+  // Carry favorite through tag/note saves; otherwise the ★ silently vanished.
+  const payload = { tags, note, favorite: !!noteFor(state.currentModel).favorite };
+  const ok = await ML.saveNote(state.currentModel.path, payload);
   if (ok) {
-    state.notes[state.currentModel.path] = { tags, note };
+    state.notes[state.currentModel.path] = payload;
     showToast('标签和备注已保存');
     renderModels();
   } else {
@@ -963,8 +980,32 @@ async function openSettings() {
     document.getElementById('col-params').checked = state.cols.params !== false;
   } catch (e) { /* keep default */ }
   refreshApiStatus();
+  if (typeof refreshEnginePanel === 'function') refreshEnginePanel();
+  if (typeof refreshProviderList === 'function') refreshProviderList();
+  if (typeof refreshKbStats === 'function') refreshKbStats();
   el.settingsModal.classList.remove('hidden');
 }
+
+// Populate the chat backend selector with saved cloud providers. Defined as a
+// function so provider add/remove can refresh it without a full reload.
+async function refreshChatBackendOptions() {
+  const sel = document.getElementById('chat-backend-pref');
+  if (!sel) return;
+  try {
+    const settings = await ML.loadSettings();
+    const providers = (settings && settings.providers) || [];
+    // Remove any previously injected provider options.
+    Array.from(sel.querySelectorAll('option[data-provider]')).forEach((o) => o.remove());
+    for (const p of providers) {
+      const opt = document.createElement('option');
+      opt.value = 'provider:' + p.id;
+      opt.setAttribute('data-provider', '1');
+      opt.textContent = '☁ ' + p.name;
+      sel.appendChild(opt);
+    }
+  } catch (_) {}
+}
+if (typeof refreshChatBackendOptions === 'function') refreshChatBackendOptions();
 
 // ---- API server UI ----
 async function refreshApiStatus() {
@@ -1031,6 +1072,300 @@ if (document.getElementById('api-copy')) {
     } catch (e) { showToast('复制失败: ' + e.message); }
   });
 }
+
+// ---- Engine advanced settings ----
+let engineDraftPath = '';
+let engineMmprojPath = '';
+async function refreshEnginePanel() {
+  try {
+    const settings = await ML.loadSettings();
+    const t = (settings && settings.engineTuning) || {};
+    const kv = document.getElementById('eng-kv-type');
+    if (kv) kv.value = t.kvCacheType || 'auto';
+    const par = document.getElementById('eng-parallel');
+    if (par) par.value = String(t.parallel || 1);
+    const fa = document.getElementById('eng-flash-attn');
+    if (fa) fa.checked = !!t.flashAttn;
+    const th = document.getElementById('eng-threads');
+    if (th) th.value = String(t.threads || 0);
+    engineDraftPath = t.draftModel || '';
+    const dn = document.getElementById('eng-draft-name');
+    if (dn) dn.textContent = engineDraftPath ? engineDraftPath.split(/[\\/]/).pop() : '未设置';
+    engineMmprojPath = t.mmproj || '';
+    const mn = document.getElementById('eng-mmproj-name');
+    if (mn) mn.textContent = engineMmprojPath ? engineMmprojPath.split(/[\\/]/).pop() : '未设置';
+    const capsEl = document.getElementById('eng-capabilities');
+    if (capsEl && ML.engineCapabilities) {
+      const caps = await ML.engineCapabilities();
+      if (caps && caps.ok) {
+        capsEl.textContent = '引擎支持的加速选项：' + (caps.flags.length ? caps.flags.join('、') : '仅基础参数（建议保持默认）');
+      } else capsEl.textContent = '引擎能力未知，已自动跳过不支持的选项。';
+    }
+  } catch (_) {}
+}
+if (ML.engineCapabilities) refreshEnginePanel();
+const engDraftPick = document.getElementById('eng-draft-pick');
+if (engDraftPick) engDraftPick.addEventListener('click', async () => {
+  try {
+    const p = await ML.pickDraftModel();
+    if (p) {
+      engineDraftPath = p;
+      const dn = document.getElementById('eng-draft-name');
+      if (dn) dn.textContent = p.split(/[\\/]/).pop();
+    }
+  } catch (_) {}
+});
+const engDraftClear = document.getElementById('eng-draft-clear');
+if (engDraftClear) engDraftClear.addEventListener('click', () => {
+  engineDraftPath = '';
+  const dn = document.getElementById('eng-draft-name');
+  if (dn) dn.textContent = '未设置';
+});
+const engMmprojPick = document.getElementById('eng-mmproj-pick');
+if (engMmprojPick) engMmprojPick.addEventListener('click', async () => {
+  try {
+    const p = await ML.pickDraftModel('mmproj');
+    if (p) {
+      engineMmprojPath = p;
+      const mn = document.getElementById('eng-mmproj-name');
+      if (mn) mn.textContent = p.split(/[\\/]/).pop();
+    }
+  } catch (_) {}
+});
+const engMmprojClear = document.getElementById('eng-mmproj-clear');
+if (engMmprojClear) engMmprojClear.addEventListener('click', () => {
+  engineMmprojPath = '';
+  const mn = document.getElementById('eng-mmproj-name');
+  if (mn) mn.textContent = '未设置';
+});
+const engSave = document.getElementById('eng-save');
+if (engSave) engSave.addEventListener('click', async () => {
+  try {
+    const settings = await ML.loadSettings();
+    settings.engineTuning = {
+      kvCacheType: (document.getElementById('eng-kv-type') || {}).value || 'auto',
+      draftModel: engineDraftPath,
+      parallel: Number((document.getElementById('eng-parallel') || {}).value) || 1,
+      flashAttn: !!(document.getElementById('eng-flash-attn') || {}).checked,
+      threads: Number((document.getElementById('eng-threads') || {}).value) || 0,
+      mmproj: engineMmprojPath,
+    };
+    await ML.saveSettings(settings);
+    const r = document.getElementById('eng-result');
+    if (r) r.textContent = '已保存。下次加载模型时生效（若正在运行请先停止再加载）。';
+    showToast('引擎参数已保存');
+  } catch (e) {
+    const r = document.getElementById('eng-result');
+    if (r) r.textContent = '保存失败：' + e.message;
+  }
+});
+
+// ---- Cloud / third-party providers ----
+async function refreshProviderList() {
+  const box = document.getElementById('provider-list');
+  if (!box) return;
+  try {
+    const settings = await ML.loadSettings();
+    const list = (settings && settings.providers) || [];
+    const active = (settings && settings.activeProvider) || '';
+    box.innerHTML = '';
+    if (!list.length) { box.textContent = '尚未添加服务商'; return; }
+    for (const p of list) {
+      const row = document.createElement('div');
+      row.className = 'provider-item' + (p.id === active ? ' active' : '');
+      const name = document.createElement('span');
+      name.textContent = (p.id === active ? '● ' : '○ ') + p.name + ' · ' + (p.model || p.baseUrl);
+      row.appendChild(name);
+      const useBtn = document.createElement('button');
+      useBtn.className = 'secondary-btn small-btn';
+      useBtn.textContent = '设为当前';
+      useBtn.addEventListener('click', async () => {
+        const s = await ML.loadSettings();
+        s.activeProvider = p.id;
+        await ML.saveSettings(s);
+        showToast('已切换到 ' + p.name);
+        refreshProviderList();
+        refreshChatBackendOptions();
+      });
+      const delBtn = document.createElement('button');
+      delBtn.className = 'secondary-btn small-btn';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', async () => {
+        const s = await ML.loadSettings();
+        s.providers = (s.providers || []).filter((x) => x.id !== p.id);
+        if (s.activeProvider === p.id) s.activeProvider = '';
+        await ML.saveSettings(s);
+        try { await ML.setSecret('provider:' + p.id, ''); } catch (_) {}
+        refreshProviderList();
+        refreshChatBackendOptions();
+      });
+      row.appendChild(useBtn);
+      row.appendChild(delBtn);
+      box.appendChild(row);
+    }
+  } catch (_) { box.textContent = '加载失败'; }
+}
+const provAdd = document.getElementById('prov-add');
+if (provAdd) provAdd.addEventListener('click', async () => {
+  const result = document.getElementById('prov-result');
+  try {
+    const name = (document.getElementById('prov-name').value || '').trim();
+    const baseUrl = (document.getElementById('prov-url').value || '').trim();
+    const model = (document.getElementById('prov-model').value || '').trim();
+    const key = (document.getElementById('prov-key').value || '').trim();
+    if (!baseUrl) { if (result) result.textContent = '请填写 Base URL'; return; }
+    const settings = await ML.loadSettings();
+    settings.providers = Array.isArray(settings.providers) ? settings.providers : [];
+    const existing = settings.providers.find((p) => p.baseUrl === baseUrl && p.model === model);
+    const id = existing ? existing.id : 'prov-' + Date.now();
+    const entry = { id, name: name || '自定义', baseUrl, model, keyRef: 'provider:' + id };
+    if (existing) Object.assign(existing, entry); else settings.providers.push(entry);
+    if (!settings.activeProvider) settings.activeProvider = id;
+    await ML.saveSettings(settings);
+    if (key) await ML.setSecret('provider:' + id, key);
+    if (result) result.textContent = '已保存「' + entry.name + '」。' + (existing ? '已更新密钥。' : '');
+    document.getElementById('prov-key').value = '';
+    refreshProviderList();
+    refreshChatBackendOptions();
+    showToast('服务商已保存');
+  } catch (e) { if (result) result.textContent = '保存失败：' + e.message; }
+});
+const provTest = document.getElementById('prov-test');
+if (provTest) provTest.addEventListener('click', async () => {
+  const result = document.getElementById('prov-result');
+  try {
+    const cfg = {
+      baseUrl: (document.getElementById('prov-url').value || '').trim(),
+      key: (document.getElementById('prov-key').value || '').trim(),
+    };
+    if (!cfg.key) {
+      // fall back to saved key for the matching base url
+      const settings = await ML.loadSettings();
+      const p = (settings.providers || []).find((x) => x.baseUrl === cfg.baseUrl);
+      if (p) cfg.key = await ML.getSecret('provider:' + p.id);
+    }
+    if (result) result.textContent = '测试中...';
+    const r = await ML.providerTest(cfg);
+    if (r && r.ok) {
+      result.textContent = '连接成功。可用模型：' + ((r.models || []).join('、') || '（列表为空）');
+    } else result.textContent = '连接失败：' + ((r && r.error) || '未知错误');
+  } catch (e) { if (result) result.textContent = '测试失败：' + e.message; }
+});
+
+// ---- Knowledge base ----
+async function refreshKbStats() {
+  const box = document.getElementById('kb-stats');
+  if (!box || !ML.kbStats) return;
+  try {
+    const r = await ML.kbStats();
+    const s = (r && r.stats) || {};
+    box.textContent = '已入库 ' + (s.docs || 0) + ' 份文档 / ' + (s.chunks || 0) + ' 个片段';
+    renderKbDocs(s.documents || []);
+  } catch (_) { box.textContent = '统计读取失败'; }
+}
+
+function renderKbDocs(docs) {
+  const box = document.getElementById('kb-docs');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!docs.length) return;
+  const head = document.createElement('div');
+  head.className = 'wp-section-title';
+  head.textContent = '已入库文档';
+  box.appendChild(head);
+  docs.forEach((d) => {
+    const row = document.createElement('div');
+    row.className = 'kb-doc-row';
+    const name = document.createElement('span');
+    name.className = 'kb-doc-name';
+    name.textContent = '📄 ' + (d.name || '未命名') + ' (' + (d.chunks || 0) + ' 段)';
+    name.title = d.name || '';
+    const inspect = document.createElement('button');
+    inspect.className = 'secondary-btn small-btn';
+    inspect.textContent = '分段';
+    inspect.addEventListener('click', async () => {
+      try {
+        const r = await ML.kbInspect(d.id);
+        if (!r || !r.ok) { showToast((r && r.error) || '分段读取失败'); return; }
+        const target = document.getElementById('kb-test-result');
+        if (target) {
+          target.innerHTML = '';
+          const h = document.createElement('div');
+          h.className = 'wp-section-title';
+          h.textContent = (r.name || d.name || '文档') + ' 的分段（' + ((r.chunks || []).length) + '）';
+          target.appendChild(h);
+          (r.chunks || []).slice(0, 20).forEach((c) => {
+            const item = document.createElement('div');
+            item.className = 'kb-match';
+            item.textContent = '#' + (c.index + 1) + ' · ' + String(c.text || '').slice(0, 160);
+            target.appendChild(item);
+          });
+        }
+      } catch (e) { showToast(t('chat.error') + e.message); }
+    });
+    const del = document.createElement('button');
+    del.className = 'secondary-btn small-btn';
+    del.textContent = '删除';
+    del.addEventListener('click', async () => {
+      if (!confirm('从知识库移除「' + (d.name || '此文档') + '」？')) return;
+      try { await ML.kbRemove(d.id); showToast('已移除'); refreshKbStats(); }
+      catch (e) { showToast(t('chat.error') + e.message); }
+    });
+    row.appendChild(name);
+    row.appendChild(inspect);
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+if (ML.kbStats) refreshKbStats();
+
+const kbTestBtn = document.getElementById('kb-test-btn');
+if (kbTestBtn) kbTestBtn.addEventListener('click', async () => {
+  const q = document.getElementById('kb-query');
+  const result = document.getElementById('kb-test-result');
+  if (!q || !result) return;
+  const question = q.value.trim();
+  if (!question) { showToast('请输入测试问题'); return; }
+  result.innerHTML = '';
+  try {
+    const r = await ML.kbRetrieve(question, 6);
+    const matches = (r && r.matches) || [];
+    if (!matches.length) { result.innerHTML = '<div class="wp-empty">没有检索到相关片段</div>'; return; }
+    const h = document.createElement('div');
+    h.className = 'wp-section-title';
+    h.textContent = '命中 ' + matches.length + ' 个片段（分数越高越相关）';
+    result.appendChild(h);
+    matches.forEach((m) => {
+      const item = document.createElement('div');
+      item.className = 'kb-match';
+      item.textContent = '[' + m.score + '] ' + m.name;
+      result.appendChild(item);
+    });
+  } catch (e) { result.textContent = '检索失败：' + e.message; }
+});
+const kbAdd = document.getElementById('kb-add');
+if (kbAdd) kbAdd.addEventListener('click', async () => {
+  const result = document.getElementById('kb-result');
+  try {
+    if (result) result.textContent = '解析并入库中...';
+    const r = await ML.kbAddFiles();
+    if (r && r.canceled) { result.textContent = ''; return; }
+    if (r && r.ok) {
+      const a = (r.added || []).map((x) => x.name + '(' + x.chunks + '片段)').join('、');
+      result.textContent = '已入库：' + (a || '无') + (r.errors && r.errors.length ? '；失败：' + r.errors.join('；') : '');
+      refreshKbStats();
+    } else result.textContent = '入库失败：' + ((r && r.error) || '未知错误');
+  } catch (e) { if (result) result.textContent = '入库失败：' + e.message; }
+});
+const kbClearBtn = document.getElementById('kb-clear');
+if (kbClearBtn) kbClearBtn.addEventListener('click', async () => {
+  try {
+    await ML.kbClear();
+    refreshKbStats();
+    const result = document.getElementById('kb-result');
+    if (result) result.textContent = '知识库已清空';
+  } catch (_) {}
+});
 
 document.getElementById('settings-save-cols').addEventListener('click', async () => {
   const settings = await ML.loadSettings();
@@ -1360,20 +1695,48 @@ const FEATURED = [
   { label: 'Llama 3.2 3B', repo: 'bartowski/Llama-3.2-3B-Instruct-GGUF' },
   { label: 'Qwen2.5 Coder', repo: 'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF' },
 ];
-(function renderFeatured() {
+// Curated catalog from main process (by use case / VRAM) + one-click download.
+async function renderFeatured() {
   const box = document.getElementById('featured-chips');
   if (!box) return;
-  FEATURED.forEach(item => {
+  box.innerHTML = '';
+  let curatedModels = [];
+  try {
+    if (ML.curatedModels) {
+      const r = await ML.curatedModels('全部', 0);
+      if (r && r.ok) curatedModels = r.models || [];
+    }
+  } catch (_) {}
+  if (!curatedModels.length) {
+    // Fallback to static list if catalog IPC unavailable.
+    FEATURED.forEach(item => {
+      const btn = document.createElement('button');
+      btn.className = 'secondary-btn';
+      btn.textContent = item.label;
+      btn.title = item.repo;
+      btn.addEventListener('click', () => openModelDetail({ id: item.repo, name: item.repo.split('/').pop(), author: item.repo.split('/')[0], source: 'mirror' }));
+      box.appendChild(btn);
+    });
+    return;
+  }
+  curatedModels.forEach((m) => {
     const btn = document.createElement('button');
-    btn.className = 'secondary-btn';
-    btn.textContent = item.label;
-    btn.title = item.repo;
+    btn.className = 'secondary-btn curated-chip';
+    btn.textContent = m.name;
+    btn.title = m.desc + '（' + m.minVramGB + 'G+ 显存）';
     btn.addEventListener('click', () => {
-      openModelDetail({ id: item.repo, name: item.repo.split('/').pop(), author: item.repo.split('/')[0], source: 'mirror' });
+      // Jump to the repo detail page so the user can pick shards / source,
+      // prefilling the exact recommended file.
+      const repo = m.hf && m.hf.repo ? m.hf.repo : '';
+      if (!repo) { showToast('该模型暂无仓库信息'); return; }
+      try { el.hfSearchInput.value = m.name.split(' ')[0]; } catch (_) {}
+      openModelDetail({ id: repo, name: repo.split('/').pop(), author: repo.split('/')[0], source: 'mirror' });
+      showToast('推荐：' + m.name + ' · ' + m.desc + '（进入后选 ' + m.quant + '）');
     });
     box.appendChild(btn);
   });
-})();
+}
+renderFeatured();
 
 // ---- Model browse UI (LM-Studio style) ----
 // Flow: type a name -> search -> click a result -> pick a quantization -> Download.
@@ -1711,6 +2074,7 @@ function renderDownloadQueue() {
   tasks.forEach((d) => {
     const item = document.createElement('div');
     item.className = 'dl-item ' + (d.status === 'done' ? 'done' : d.status === 'error' ? 'error' : '');
+    item.dataset.id = d.id;
     const pct = d.total > 0 ? Math.min(100, Math.round(d.loaded / d.total * 100)) : 0;
     let statusText = d.status;
     if (d.status === 'downloading') {
@@ -1783,11 +2147,50 @@ ML.onDownloadProgress((p) => {
   d.loaded = p.loaded || 0;
   d.total = p.total || d.total;
   d.speed = p.speed || 0;
+  // Progress ticks used to destroy and rebuild every card (plus a disk write)
+  // every 400ms. While actively downloading, patch just the text + bar.
+  let node = null;
+  for (const child of el.downloadQueue.children) {
+    if (child.dataset && child.dataset.id === p.id) { node = child; break; }
+  }
+  if (node && p.status === 'downloading') {
+    const statusEl = node.querySelector('.dl-item-status');
+    const bar = node.querySelector('.dl-progress-bar');
+    if (statusEl) statusEl.textContent = `${formatSize(d.loaded)} / ${d.total ? formatSize(d.total) : '?'}  ${d.speed ? formatSize(d.speed) + '/s' : ''}`;
+    if (bar && d.total > 0) bar.style.width = Math.min(100, Math.round(d.loaded / d.total * 100)) + '%';
+    persistDownloads();
+    return;
+  }
   renderDownloadQueue();
+});
+
+// Closing the window within a debounce window (600ms sessions / 700ms notes)
+// used to lose the last message or edit: the timers died with the page. The
+// main process exposes a synchronous flush specifically for beforeunload.
+window.addEventListener('beforeunload', () => {
+  try {
+    if (!ML.flushState) return;
+    const payload = {};
+    if (chatState.saveTimer) {
+      clearTimeout(chatState.saveTimer);
+      chatState.saveTimer = null;
+      syncCurrentSession();
+      payload.sessions = { activeId: chatState.activeSessionId, sessions: chatState.sessions };
+    }
+    if (noteState.saveTimer && noteState.pendingPayload) {
+      clearTimeout(noteState.saveTimer);
+      noteState.saveTimer = null;
+      payload.workNote = noteState.pendingPayload;
+      noteState.pendingPayload = null;
+    }
+    ML.flushState(payload);
+  } catch (_) { /* best effort; never block window close */ }
 });
 
 // ---- Init ----
 (async () => {
+  // POLISH v9: keep the shell layout in sync from the very first paint.
+  document.body.dataset.view = state.view || 'all';
   applyTheme('light'); // default until saved theme loads
   state.folders = await ML.loadFolders();
   state.notes = await ML.loadNotes();
@@ -1840,7 +2243,7 @@ function persistDownloads() {
   if (saveDownloadsTimer) clearTimeout(saveDownloadsTimer);
   saveDownloadsTimer = setTimeout(() => {
     try { ML.saveDownloads(Object.values(state.downloads)); } catch (e) { /* ignore */ }
-  }, 500);
+  }, 1500);
 }
 
 // ============================================================
@@ -1881,7 +2284,104 @@ const WORK_MODES = {
   translate: '你是专业翻译。忠实原文、术语准确、表达自然。只输出译文，不解释。',
   code: '你是资深程序员。只指出真实存在的问题（bug、边界、安全、性能），按严重程度排序，并给出修改后的关键代码。不要空泛建议。',
   data: '你是数据分析助手。只依据用户提供的数据回答，说明计算口径；数据不足时明确说无法判断，绝不编造数字。',
+  meeting: '你是会议纪要秘书。严格依据用户提供的会议记录/录音文字整理，不得编造未提及的发言或结论。固定按四段输出：①【会议信息】时间/地点/参会人（缺失就写"未提及"）；②【议题与讨论】每个议题一句话；③【结论】明确列出的决定；④【待办事项】用表格，列为「事项 | 负责人 | 截止时间 | 状态」，缺失项写"待定"。只输出纪要，不写解释。',
+  email: '你是商务邮件写作助手。根据用户的意图写一封完整邮件。固定按四段输出：①【主题】一行；②【称呼】；③【正文】分段、语气得体、信息完整；④【落款】。用户没给的信息用占位符（如 [姓名]），不要编造具体人名公司名。只输出邮件，不写解释。',
+  weekly: '你是周报助手。严格依据用户提供的工作记录撰写周报，不编造数据。固定按四段输出：①【本周完成】条目列表；②【关键数据】用表格「指标 | 数值 | 环比」，没数据写"未提供"；③【风险与问题】；④【下周计划】条目列表，每条带预期产出。只输出周报，不写解释。',
 };
+
+// ---- AI toolbox: tasks, not a software catalogue --------------------------
+// Each card opens a chat already configured with the matching work mode and a
+// concrete prompt. The user supplies only their own material — no setup.
+const AI_TOOL_ICONS = {
+  summary: '<path d="M4 6h16M4 11h12M4 16h9"/><path d="m17 15 2 2 3-4"/>',
+  translate: '<path d="M4 5h10M9 3v2M6 5c0 5 3 8 8 9M4 11c2 3 5 5 9 6"/><path d="m13 20 4-9 4 9M15 17h6"/>',
+  writing: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>',
+  email: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+  weekly: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  meeting: '<path d="M8 3h8a2 2 0 0 1 2 2v16l-6-3-6 3V5a2 2 0 0 1 2-2z"/><path d="M9 9h6M9 13h6"/>',
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
+  data: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+  research: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5M8 11h6M11 8v6"/>',
+  folder: '<path d="M4 7h6l2 2h8v10H4z"/>',
+  pc: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+};
+
+const AI_TOOL_GROUPS = [
+  { title: '写作与文档', hint: '贴入内容，直接出成品', tools: [
+    { name: '总结提炼', desc: '长文变要点，附一句结论', icon: 'summary', mode: 'summary', web: 0, prompt: '请总结下面资料的要点，用清晰条目列出，控制在 300 字以内：\n' },
+    { name: '翻译润色', desc: '中英互译，保留原意格式', icon: 'translate', mode: 'translate', web: 0, prompt: '请把下面的内容翻译成另一种语言（中译英/英译中），保持原意和格式：\n' },
+    { name: '改写润色', desc: '表达更清晰、专业、简洁', icon: 'writing', mode: 'writing', web: 0, prompt: '请把下面这段文字改写得更清晰、简洁、专业，保留原意：\n' },
+    { name: '写邮件', desc: '给要点，出完整商务邮件', icon: 'email', mode: 'email', web: 0, prompt: '请帮我写一封邮件，收件人、目的和要点如下：\n' },
+    { name: '写周报', desc: '工作记录整理成结构化周报', icon: 'weekly', mode: 'weekly', web: 0, prompt: '请把下面的工作记录整理成周报：\n' },
+    { name: '会议纪要', desc: '贴记录，出结论和待办表格', icon: 'meeting', mode: 'meeting', web: 0, prompt: '请把下面的会议记录整理成结构化会议纪要：\n' },
+  ] },
+  { title: '代码与数据', hint: '审查、解读、产出文件', tools: [
+    { name: '代码审查', desc: '只报真问题，给关键改法', icon: 'code', mode: 'code', web: 0, prompt: '请审查下面的代码，只指出真实问题并给出修改后的关键片段：\n' },
+    { name: '数据解读', desc: '说明口径，缺数据不编造', icon: 'data', mode: 'data', web: 0, prompt: '请分析下面的数据，说明计算口径和结论；数据不足时直接说明：\n' },
+    { name: '生成文档', desc: '直接产出 Word/Markdown 文件', icon: 'doc', mode: 'general', web: 0, prompt: '请根据我接下来给的内容写一份完整文档，并保存成文件（用 [[DOC:文件名.md]] 包裹正文）：\n' },
+  ] },
+  { title: '联网与研究', hint: '实时检索，带来源回答', tools: [
+    { name: '实时搜索', desc: '查最新信息，附来源链接', icon: 'search', mode: 'general', web: 1, prompt: '请联网搜索并总结下面的问题，附上来源链接：\n' },
+    { name: '对比调研', desc: '多方案对比，给明确建议', icon: 'research', mode: 'general', web: 1, prompt: '请联网搜索并对比下面几个选项的优缺点，给出明确建议和来源：\n' },
+  ] },
+  { title: '电脑操作', hint: '本地执行，动文件前会确认', tools: [
+    { name: '找文件', desc: '按大小/时间列出本地文件', icon: 'folder', mode: 'general', web: 0, prompt: '列出我桌面上最大的 10 个文件，按大小排序（用脚本查询，别猜）' },
+    { name: '打开应用', desc: '说一句，直接打开本机软件', icon: 'pc', mode: 'general', web: 0, prompt: '帮我打开记事本' },
+    { name: '电脑配置', desc: '判断能不能跑本地大模型', icon: 'pc', mode: 'general', web: 0, prompt: '查看我的电脑配置，说明能否流畅运行本地 7B 模型' },
+  ] },
+];
+
+function renderAiToolbox() {
+  const box = document.getElementById('ai-toolbox');
+  if (!box || box.childElementCount) return;
+  for (const group of AI_TOOL_GROUPS) {
+    const sec = document.createElement('section');
+    sec.className = 'ai-tool-group';
+    const head = document.createElement('div');
+    head.className = 'ai-tool-group-head';
+    const title = document.createElement('div');
+    title.className = 'ai-tool-group-title';
+    title.textContent = group.title;
+    const hint = document.createElement('div');
+    hint.className = 'ai-tool-group-hint';
+    hint.textContent = group.hint;
+    head.appendChild(title);
+    head.appendChild(hint);
+    const grid = document.createElement('div');
+    grid.className = 'ai-tool-grid';
+    for (const tool of group.tools) {
+      const btn = document.createElement('button');
+      btn.className = 'tool-example ai-tool';
+      btn.setAttribute('data-chat-prompt', tool.prompt);
+      btn.setAttribute('data-chat-web', String(tool.web));
+      btn.setAttribute('data-mode', tool.mode);
+      const icon = document.createElement('span');
+      icon.className = 'ai-tool-icon';
+      icon.innerHTML = '<svg viewBox="0 0 24 24">' + (AI_TOOL_ICONS[tool.icon] || '') + '</svg>';
+      const name = document.createElement('span');
+      name.className = 'ai-tool-name';
+      name.textContent = tool.name;
+      const desc = document.createElement('span');
+      desc.className = 'ai-tool-desc';
+      desc.textContent = tool.desc;
+      btn.appendChild(icon);
+      btn.appendChild(name);
+      btn.appendChild(desc);
+      if (tool.web) {
+        const tag = document.createElement('span');
+        tag.className = 'ai-tool-tag';
+        tag.textContent = '联网';
+        btn.appendChild(tag);
+      }
+      grid.appendChild(btn);
+    }
+    sec.appendChild(head);
+    sec.appendChild(grid);
+    box.appendChild(sec);
+  }
+}
 
 // Keep a clean copy of the welcome screen so "new chat" can restore it.
 let welcomeTemplate = null;
@@ -1901,6 +2401,8 @@ function createSession() {
     createdAt: Date.now(),
     updatedAt: Date.now(),
     messages: [],
+    workLog: [],   // tool-execution timeline for the work panel
+    artifacts: [], // generated files [{ name, path, at }]
   };
   chatState.sessions.unshift(s);
   chatState.activeSessionId = s.id;
@@ -2006,19 +2508,33 @@ function switchSession(id) {
   renderContextBar();
   renderChatSessions();
   renderHistoryMessages();
+  renderWorkPanel();
   persistSessions(true);
 }
 
 function deleteSession(id) {
+  // Deleting the active session mid-stream used to rebuild the DOM while the
+  // in-flight reply kept writing: the assistant message landed in the NEXT
+  // session and was persisted there. Refuse while busy, like switchSession.
+  if (chatState.streaming) { showToast(t('chat.busy')); return; }
   chatState.sessions = chatState.sessions.filter((s) => s.id !== id);
   if (chatState.activeSessionId === id) {
-    if (!chatState.sessions.length) createSession();
-    else {
+    if (!chatState.sessions.length) {
+      createSession();
+      // createSession only changes data — render all panes, or the deleted
+      // session's bubbles and work panel stay on screen.
+      chatState.history = [];
+      chatState.contextFiles = [];
+      renderContextBar();
+      renderHistoryMessages();
+      renderWorkPanel();
+    } else {
       chatState.activeSessionId = chatState.sessions[0].id;
       chatState.history = chatState.sessions[0].messages || [];
       chatState.contextFiles = [];
       renderContextBar();
       renderHistoryMessages();
+      renderWorkPanel();
     }
   }
   renderChatSessions();
@@ -2053,6 +2569,7 @@ function buildWorkContext(searchEnabled) {
     '[[ACTION:list_dir|路径]] 列出目录文件（路径留空表示用户目录）',
     '[[ACTION:read_file|完整路径]] 读取文本文件内容；[[ACTION:clipboard_write|内容]] 写入剪贴板',
     '[[ACTION:system_info]] 查看电脑配置',
+    '[[ACTION:write_file|完整路径]] 把生成好的完整文档内容保存到本地文件（会弹窗让用户确认位置）。内容必须用 [[DOC:完整路径]] 包裹后放在标记前面，例如：\\n[[DOC:C:\\Users\\我\\报告.md]]\\n报告的完整正文写在这里\\n[[/DOC]]\\n[[ACTION:write_file|C:\\Users\\我\\报告.md]]。DOC 标记单独一行，路径要和 write_file 的路径一致。不要只写标记不带 DOC 内容，否则会存成空文件。',
     '[[SCRIPT:PowerShell脚本]] 运行脚本操作电脑。执行前会弹窗让用户确认，用 Write-Output 输出结果。示例：[[SCRIPT:Get-ChildItem $env:USERPROFILE\\Desktop | Select-Object -First 20 Name]]',
     '[[ACTION:download_software|7zip]] 下载常用软件（7zip/vscode/chrome/firefox/vlc/notepadpp/git/python/ollama/etcher/audacity/mailmaster）'
   );
@@ -2134,29 +2651,46 @@ async function attachContextFiles() {
   await ingestContextPaths(picked.files.map((f) => f.path));
 }
 
-async function exportChat() {
-  if (!chatState.history.length) { showToast(t('chat.sessionEmpty')); return; }
-  syncCurrentSession();
+async function exportChat(format, historyOverride) {
+  // Callers that export something other than the current conversation (e.g.
+  // a note) pass an explicit history. Never mutate chatState.history or call
+  // syncCurrentSession in that case: doing so used to overwrite the current
+  // session's title/messages with the exported stand-in.
+  const history = Array.isArray(historyOverride) ? historyOverride : null;
+  const source = history || chatState.history;
+  if (!source.length) { showToast(t('chat.sessionEmpty')); return; }
+  if (!history) syncCurrentSession();
+  const fmt = format || 'md';
   const md = [
     '# ModelLodge ' + (t('chat.title') || 'Chat'),
     '',
     t('chat.export') + ': ' + new Date().toLocaleString(),
     '',
-    ...chatState.history.map((m) =>
+    ...source.map((m) =>
       '## ' + (m.role === 'user' ? (t('chat.user') || '我') : (t('chat.assistant') || 'AI')) + '\n\n' + m.content
     ),
   ].join('\n\n');
   try {
-    const r = await ML.exportChatMd(md, 'ModelLodge-' + new Date().toISOString().slice(0, 10) + '.md');
+    const suggested = 'ModelLodge-' + new Date().toISOString().slice(0, 10);
+    const r = await ML.exportChatMd(md, suggested, fmt);
     if (r && r.ok) showToast(t('chat.exported') + '：' + r.path);
   } catch (e) { showToast(t('chat.error') + e.message); }
 }
 
 // Jump into the chat with a ready-to-send prompt. Search examples also turn
 // on the web tool, so the model is allowed to decide when to search.
-function goToChatWithPrompt(prompt, enableWeb) {
+function goToChatWithPrompt(prompt, enableWeb, mode) {
   const nav = document.querySelector('.nav-item[data-view="chat"]');
   if (nav) nav.click();
+  // AI toolbox cards carry their work mode so the local model gets the right
+  // system prompt without the user hunting through the dropdown.
+  if (mode) {
+    const modeSelect = document.getElementById('chat-mode');
+    if (modeSelect && modeSelect.querySelector('option[value="' + mode + '"]')) {
+      modeSelect.value = mode;
+      chatState.mode = mode;
+    }
+  }
   if (enableWeb) {
     const toggle = document.getElementById('chat-web-toggle');
     if (toggle) toggle.checked = true;
@@ -2165,6 +2699,194 @@ function goToChatWithPrompt(prompt, enableWeb) {
     el.chatInput.value = prompt;
     el.chatInput.focus();
   }
+}
+
+// ---- Work notes: Markdown notepad interop with chat -----------------------
+const noteState = { list: [], currentId: null, saveTimer: null, pendingPayload: null };
+
+function notePreview(text) {
+  const box = document.getElementById('note-preview');
+  if (!box) return;
+  box.innerHTML = text
+    ? (window.Markdown ? Markdown.render(text) : esc(text))
+    : '<div class="wp-empty">预览区 · 右侧编辑 Markdown，这里实时渲染</div>';
+}
+
+function renderNotesList() {
+  const list = document.getElementById('notes-list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!noteState.list.length) {
+    list.innerHTML = '<div class="wp-empty">还没有笔记，点「新建」开始</div>';
+    return;
+  }
+  noteState.list.forEach((n) => {
+    const row = document.createElement('button');
+    row.className = 'notes-list-item' + (n.id === noteState.currentId ? ' active' : '');
+    const title = document.createElement('span');
+    title.textContent = n.title || '未命名笔记';
+    const time = document.createElement('small');
+    time.textContent = new Date(n.updatedAt || Date.now()).toLocaleDateString();
+    row.appendChild(title);
+    row.appendChild(time);
+    row.addEventListener('click', () => openNote(n.id));
+    list.appendChild(row);
+  });
+}
+
+// Snapshot-based save. A single debounce timer keyed to the *captured* note
+// avoids losing the last edit when switching notes quickly, and lets us flush
+// pending content before delete/switch/reload so a deleted note can't "revive".
+function flushNoteSave() {
+  if (!noteState.saveTimer) return Promise.resolve(true);
+  clearTimeout(noteState.saveTimer);
+  noteState.saveTimer = null;
+  const payload = noteState.pendingPayload;
+  noteState.pendingPayload = null;
+  if (!payload) return Promise.resolve(true);
+  return ML.worknoteSave(payload).then((r) => {
+    if (r && r.ok) {
+      const i = noteState.list.findIndex((n) => n.id === payload.id);
+      const updated = { ...payload, updatedAt: (r.note && r.note.updatedAt) || Date.now() };
+      if (i >= 0) noteState.list[i] = updated; else noteState.list.unshift(updated);
+      renderNotesList();
+      return true;
+    }
+    // Keep the snapshot so a later flush can retry — dropping it here lost
+    // the user's last edit forever when the save failed.
+    noteState.pendingPayload = payload;
+    showToast('笔记保存失败' + (r && r.error ? '：' + r.error : ''));
+    return false;
+  }).catch(() => {
+    noteState.pendingPayload = payload;
+    return false;
+  });
+}
+
+let noteOpenEpoch = 0; // discard stale async note switches (rapid B->C clicks)
+async function openNote(id) {
+  const my = ++noteOpenEpoch;
+  // Flush ANY pending edit before swapping the editor DOM — including an edit
+  // to the very note being clicked. The old code skipped the flush when the
+  // ids matched, then overwrote the editor with stale list content, silently
+  // losing the user's last keystrokes.
+  const saved = await flushNoteSave();
+  // A second click while the first flush was awaiting IPC won: drop the older
+  // switch so it cannot overwrite the editor with the wrong note's content.
+  if (my !== noteOpenEpoch) return;
+  // If the pending edit could not be persisted, do NOT overwrite the editor
+  // with stale list content — that silently erased the user's latest typing.
+  if (!saved) { showToast('笔记尚未保存成功，已保留当前内容'); return; }
+  const n = noteState.list.find((x) => x.id === id);
+  if (!n) return;
+  noteState.currentId = id;
+  const title = document.getElementById('note-title');
+  const editor = document.getElementById('note-editor');
+  if (title) title.value = n.title || '';
+  if (editor) editor.value = n.content || '';
+  notePreview(n.content || '');
+  renderNotesList();
+}
+
+function saveCurrentNote(immediate) {
+  const title = document.getElementById('note-title');
+  const editor = document.getElementById('note-editor');
+  if (!editor || !noteState.currentId) return;
+  const payload = {
+    id: noteState.currentId,
+    title: (title && title.value || '').trim() || '未命名笔记',
+    content: editor.value,
+  };
+  noteState.pendingPayload = payload;
+  if (immediate) { flushNoteSave(); return; }
+  if (noteState.saveTimer) clearTimeout(noteState.saveTimer);
+  noteState.saveTimer = setTimeout(flushNoteSave, 700);
+}
+
+async function initNotesView() {
+  await flushNoteSave(); // never overwrite an unsaved edit with disk content
+  try {
+    const r = await ML.worknoteList();
+    if (Array.isArray(r)) noteState.list = r;
+  } catch (_) { noteState.list = []; }
+  if (!noteState.currentId && noteState.list.length) noteState.currentId = noteState.list[0].id;
+  if (noteState.currentId && !noteState.list.some((n) => n.id === noteState.currentId)) noteState.currentId = noteState.list.length ? noteState.list[0].id : null;
+  renderNotesList();
+  if (noteState.currentId) await openNote(noteState.currentId);
+  else { const e = document.getElementById('note-editor'); if (e) e.value = ''; notePreview(''); }
+}
+
+async function newNote() {
+  // Must await: creating the new note took over the editor while the previous
+  // note's debounced save was still in flight. If that save failed, its
+  // retry snapshot was overwritten by the new note's payload and lost.
+  const saved = await flushNoteSave();
+  if (!saved) { showToast('笔记尚未保存成功，已保留当前内容'); return; }
+  const id = 'n-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const fresh = { id, title: '未命名笔记', content: '', updatedAt: Date.now() };
+  noteState.list.unshift(fresh);
+  noteState.currentId = id;
+  openNote(id);
+  ML.worknoteSave(fresh).then((r) => {
+    if (!r || !r.ok) { showToast('新建笔记失败' + (r && r.error ? '：' + r.error : '')); noteState.list = noteState.list.filter((n) => n.id !== id); }
+  }).catch(() => {});
+}
+
+function deleteCurrentNote() {
+  if (!noteState.currentId) return;
+  // Cancel + discard the pending debounce, otherwise the timer would resurrect
+  // the note by saving it again after deletion.
+  if (noteState.saveTimer) { clearTimeout(noteState.saveTimer); noteState.saveTimer = null; noteState.pendingPayload = null; }
+  const id = noteState.currentId;
+  ML.worknoteDelete(id).then((r) => {
+    if (!r || !r.ok) { showToast('删除失败' + (r && r.error ? '：' + r.error : '')); return; }
+    noteState.list = noteState.list.filter((n) => n.id !== id);
+    noteState.currentId = noteState.list.length ? noteState.list[0].id : null;
+    renderNotesList();
+    if (noteState.currentId) openNote(noteState.currentId);
+    else { const e = document.getElementById('note-editor'); if (e) e.value = ''; notePreview(''); showToast('已删除'); }
+  }).catch((e) => showToast(t('chat.error') + e.message));
+}
+
+function sendNoteToChat() {
+  const editor = document.getElementById('note-editor');
+  if (!editor || !editor.value.trim()) { showToast('笔记是空的'); return; }
+  goToChatWithPrompt(editor.value.trim(), false);
+}
+
+// Save a chat message (markdown) into a new work note.
+function saveMessageAsNote(markdownText) {
+  if (!markdownText || !markdownText.trim()) { showToast('内容是空的'); return; }
+  const id = 'n-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const title = markdownText.trim().split('\n')[0].replace(/^#+\s*/, '').slice(0, 40) || '对话摘录';
+  const note = { id, title, content: markdownText, updatedAt: Date.now() };
+  noteState.list.unshift(note);
+  ML.worknoteSave(note).then((r) => {
+    if (r && r.ok) showToast('已存为笔记：' + title);
+    else { noteState.list = noteState.list.filter((n) => n.id !== id); showToast('存笔记失败' + (r && r.error ? '：' + r.error : '')); }
+  }).catch((e) => { noteState.list = noteState.list.filter((n) => n.id !== id); showToast(t('chat.error') + e.message); });
+}
+
+// Wire up notes UI once at load.
+function initNotesUI() {
+  const newBtn = document.getElementById('note-new');
+  if (newBtn) newBtn.addEventListener('click', newNote);
+  const delBtn = document.getElementById('note-delete');
+  if (delBtn) delBtn.addEventListener('click', deleteCurrentNote);
+  const sendBtn = document.getElementById('note-send-chat');
+  if (sendBtn) sendBtn.addEventListener('click', sendNoteToChat);
+  const editor = document.getElementById('note-editor');
+  if (editor) editor.addEventListener('input', () => { notePreview(editor.value); saveCurrentNote(false); });
+  const title = document.getElementById('note-title');
+  if (title) title.addEventListener('input', () => saveCurrentNote(false));
+  const exportBtn = document.getElementById('note-export');
+  if (exportBtn) exportBtn.addEventListener('click', () => {
+    const editor = document.getElementById('note-editor');
+    const title = document.getElementById('note-title');
+    const content = '# ' + ((title && title.value) || '笔记') + '\n\n' + ((editor && editor.value) || '');
+    // Export the note as its own document without ever touching chatState.history.
+    exportChat('md', [{ role: 'user', content: '笔记导出' }, { role: 'assistant', content: content }]);
+  });
 }
 
 function applyWelcomePrompt(action) {
@@ -2195,6 +2917,9 @@ function applyWelcomePrompt(action) {
     summary: ['summary', 'wc.summaryPrompt'],
     translate: ['translate', 'wc.translatePrompt'],
     code: ['code', 'wc.codePrompt'],
+    meeting: ['meeting', 'wc.meetingPrompt'],
+    weekly: ['weekly', 'wc.weeklyPrompt'],
+    email: ['email', 'wc.emailPrompt'],
   };
   const hit = presets[action];
   if (!hit) return;
@@ -2232,6 +2957,7 @@ function applyWelcomePrompt(action) {
   renderChatSessions();
   renderContextBar();
   if (chatState.history.length) renderHistoryMessages();
+  renderWorkPanel();
 })();
 
 // ---------- 内置引擎 ----------
@@ -2472,14 +3198,17 @@ function currentChatModel() {
   return findModel(p) || { path: p, name: String(p).split(/[\\/]/).pop() };
 }
 let modelChecking = false;
+let modelCheckRunId = 0;
 if (el.btnModelCheck) {
   el.btnModelCheck.addEventListener('click', async () => {
     if (modelChecking) {
-      try { await ML.modelCheckCancel(); } catch (_) {}
+      // Cancel only the run this button started, never an unrelated one.
+      try { await ML.modelCheckCancel(modelCheckRunId); } catch (_) {}
       return;
     }
     const model = currentChatModel();
     if (!model || !model.path) { showToast('请先选择一个模型'); return; }
+    modelCheckRunId += 1;
     modelChecking = true;
     el.btnModelCheck.disabled = true;
     el.btnModelCheck.textContent = '体检中...';
@@ -2499,7 +3228,7 @@ if (el.btnModelCheck) {
         ctx: Number(el.chatCtx.value) || 4096,
         backendPreference: el.chatBackendPref ? el.chatBackendPref.value : 'auto',
         maxNgl: 99,
-      });
+      }, modelCheckRunId);
       if (!r || !r.ok) { el.modelCheckReport.textContent = '体检失败：' + ((r && r.error) || '未知错误'); return; }
       const rep = r.report;
       const lines = ['【体检报告】' + (rep.name || '')];
@@ -2537,16 +3266,40 @@ async function launchEngineWith(model) {
     const r = await ML.engineStart(model.path, opts);
     chatState.runningBackend = r.backend || null;
     if (!r.ok) {
-      // GPU offload can fail on odd drivers — retry on CPU rather than give up.
+      // GPU offload can fail (stuck CUDA context / another app holding VRAM).
+      // Fall back to CPU so the user is not stuck, but make it LOUD and
+      // RECOVERABLE: previously this silently switched to -ngl 0 and the
+      // unchecked box was never persisted, so chat ran ~20x slower forever
+      // with no clue why. Now we persist, warn in the status bar, and give a
+      // one-click retry button.
       if (el.chatGpu && el.chatGpu.checked) {
-        showToast(t('chat.gpuFallback'));
+        showToast(t('chat.gpuFallback') + '（CPU 会明显变慢）');
         el.chatGpu.checked = false;
+        try { await ML.saveSettings({ gpuEnabled: false }); } catch (_) {}
         const cpu = await ML.engineStart(model.path, {
           ctx: opts.ctx, gpuLayers: 0, backendPreference: 'cpu', timeout: 300000,
         });
         if (cpu.ok) {
           chatState.engineRunning = true;
-          el.chatStatus.textContent = t('chat.engineReady') + (model.name || '');
+          chatState.fallbackToCpu = true;
+          chatState.fallbackModel = model;
+          el.chatStatus.textContent = '⚠ 已切到 CPU（显卡启动失败，速度约慢 20 倍） · ' + (model.name || '');
+          if (el.chatStatus) {
+            el.chatStatus.style.color = '#d97706';
+            el.chatStatus.style.cursor = 'pointer';
+            el.chatStatus.title = '点击重新尝试用显卡加速';
+            el.chatStatus.onclick = async () => {
+              if (!chatState.fallbackModel) return;
+              el.chatStatus.style.color = '';
+              el.chatStatus.style.cursor = '';
+              el.chatStatus.onclick = null;
+              chatState.fallbackToCpu = false;
+              el.chatGpu.checked = true;
+              try { await ML.saveSettings({ gpuEnabled: true }); } catch (_) {}
+              try { await ML.engineStop(); } catch (_) {}
+              await launchEngineWith(chatState.fallbackModel);
+            };
+          }
           return true;
         }
       }
@@ -2575,12 +3328,26 @@ async function launchEngineWith(model) {
 // ---------- 初始化 ----------
 
 async function initChatView() {
+  // The main process clears its engine handle and tells us when llama-server
+  // dies. Without this the UI kept saying "ready" and requests hit a dead port.
+  if (ML.onEngineCrashed) {
+    ML.onEngineCrashed((info) => {
+      chatState.engineRunning = false;
+      const reason = (info && info.reason) || '本地引擎已退出';
+      if (el.chatStatus) el.chatStatus.textContent = reason + '，请重新加载模型';
+      showToast(reason + '，点「加载模型」可重启');
+    });
+  }
   await refreshEngineStatus();
   await refreshVram();
   if (vramTimer) clearInterval(vramTimer);
+  // nvidia-smi is a fresh child process on every poll. 3s was wasteful even
+  // when the window was in a background tab — 10s + visibility check keeps
+  // the status useful without constant process/GC churn.
   vramTimer = setInterval(() => {
+    if (document.hidden) return;
     if (state.view === 'chat' && !document.getElementById('chat-view').classList.contains('hidden')) refreshVram();
-  }, 3000);
+  }, 10000);
   renderChatModelSelect();
   await refreshChatBackends();
   renderChatModelSelect();
@@ -2761,13 +3528,19 @@ function appendChatMessage(role, content, isError) {
     copy.className = 'chat-msg-copy';
     copy.textContent = t('chat.copy') || '复制';
     copy.addEventListener('click', async () => {
-      const text = bubble.textContent || '';
+      const text = bubble.dataset.raw || bubble.textContent || '';
       if (!text) return;
       try { if (ML.copyText) await ML.copyText(text); } catch (_) { /* ignore */ }
       copy.textContent = t('chat.copied') || '已复制';
       setTimeout(() => { copy.textContent = t('chat.copy') || '复制'; }, 1300);
     });
     actions.appendChild(copy);
+    const saveNoteBtn = document.createElement('button');
+    saveNoteBtn.className = 'chat-msg-copy';
+    saveNoteBtn.textContent = '📝 存为笔记';
+    saveNoteBtn.title = '把这条回答保存为笔记（可在笔记页编辑/导出）';
+    saveNoteBtn.addEventListener('click', () => saveMessageAsNote(bubble.dataset.raw || content || ''));
+    actions.appendChild(saveNoteBtn);
     wrap.appendChild(actions);
   }
   el.chatMessages.appendChild(wrap);
@@ -2781,6 +3554,10 @@ function appendChatMessage(role, content, isError) {
 // Make sure a model is loaded and ready before sending.
 async function ensureModelReady() {
   const sel = el.chatModelSelect.value;
+  // A cloud provider needs no local engine at all — skip model checks.
+  const backendSel = document.getElementById('chat-backend-pref');
+  const backendVal = (backendSel && backendSel.value) || '';
+  if (backendVal.indexOf('provider:') === 0) return true;
   // A local GGUF needs the built-in engine up, regardless of any external
   // backend that happens to be online (those bypass our driver/OOM gates).
   const isLocalSel = (chatState.localModels || []).some((m) => m.path === sel);
@@ -2837,6 +3614,10 @@ function attachSearchSources(bubble, results) {
 // The marker text is stripped from the visible answer; execution only happens
 // when the user clicks the card's button.
 function renderAssistantContent(bubble, raw) {
+  // Keep the authoritative Markdown source on the bubble. After rich rendering
+  // the DOM only holds visible text (tables lose their pipes, code fences,
+  // links lose URLs) — copy and "save as note" must use the raw source.
+  bubble.dataset.raw = String(raw || '');
   const re = /\[\[ACTION:([a-z_]+)(?:\|([^\]]+))?\]\]/g;
   const actions = [];
   let match;
@@ -2844,9 +3625,18 @@ function renderAssistantContent(bubble, raw) {
     actions.push({ key: match[1], param: (match[2] || '').trim() });
   }
   const clean = String(raw || '').replace(re, '').trim();
-  bubble.textContent = clean || (actions.length
-    ? '已准备好下面的操作，点「执行」后才会真正运行：'
-    : (t('chat.emptyReply') || ''));
+  // Rich rendering: tables / headings / lists / code must be visible, not raw
+  // pipe-and-mark strings. Markdown.render escapes all model text first.
+  if (window.Markdown) {
+    bubble.innerHTML = clean
+      ? Markdown.render(clean)
+      : (actions.length ? esc('已准备好下面的操作，点「执行」后才会真正运行：') : esc(t('chat.emptyReply') || ''));
+    bubble.classList.add('chat-md');
+  } else {
+    bubble.textContent = clean || (actions.length
+      ? '已准备好下面的操作，点「执行」后才会真正运行：'
+      : (t('chat.emptyReply') || ''));
+  }
 
   const wrap = bubble.parentElement;
   if (!wrap) return actions;
@@ -2925,10 +3715,26 @@ const TOOL_LABELS = {
 
 function parseToolCalls(raw) {
   const text = String(raw || '');
+  // [[DOC:path]]...[[/DOC]] carries the actual file body for write_file.
+  // Extract it first so the content never leaks into the visible answer.
+  const docRe = /\[\[DOC:([^\]\r\n]*)\]\]([\s\S]*?)\[\[\/DOC\]\]/g;
+  const docs = new Map();
+  let dm;
+  while ((dm = docRe.exec(text))) {
+    const p = dm[1].trim();
+    docs.set(p, dm[2]);
+    if (!docs.has('*')) docs.set('*', dm[2]); // fallback: single doc block
+  }
+  if (docs.size === 1) docs.set('*', [...docs.values()][0]);
+
+  // Scan for tool markers ONLY outside DOC bodies. A model writing a document
+  // that *documents* tool syntax (e.g. "[[SEARCH:...]]") must not trigger a
+  // real search, nor push the real write_file past the 2-call limit.
+  const scanText = text.replace(docRe, '');
   const re = /\[\[(SEARCH|ACTION|SCRIPT):([\s\S]*?)\]\]/g;
   const calls = [];
   let m;
-  while ((m = re.exec(text))) {
+  while ((m = re.exec(scanText))) {
     const kind = m[1].toLowerCase();
     const body = m[2].trim();
     if (kind === 'search' && body) {
@@ -2937,15 +3743,112 @@ function parseToolCalls(raw) {
       const i = body.indexOf('|');
       const key = (i < 0 ? body : body.slice(0, i)).trim();
       const param = (i < 0 ? '' : body.slice(i + 1)).trim();
-      if (key) calls.push({ kind, key, param });
+      if (key) {
+        const call = { kind, key, param };
+        if (key === 'write_file' || key === 'create_file') {
+          call.content = docs.get(param) || docs.get('*') || '';
+        }
+        calls.push(call);
+      }
     } else if (kind === 'script' && body) {
       calls.push({ kind, script: body });
     }
   }
-  return { calls: calls.slice(0, 2), clean: text.replace(re, '').trim() };
+  // Strip both tool markers and DOC blocks from what the user sees.
+  const clean = text.replace(docRe, '').replace(re, '').trim();
+  return { calls: calls.slice(0, 2), clean };
+}
+
+// ---- Work panel: execution timeline + artifacts (Cherry-style workspace) ----
+function workSession() {
+  return currentSession();
+}
+
+function addWorkEvent(icon, label, detail, ok) {
+  const s = workSession();
+  if (!s) return;
+  if (!Array.isArray(s.workLog)) s.workLog = [];
+  s.workLog.push({ at: Date.now(), icon, label, detail: detail || '', ok: ok !== false });
+  if (s.workLog.length > 200) s.workLog = s.workLog.slice(-200);
+  renderWorkPanel();
+  persistSessions(); // debounced: don't lose the timeline if the app exits mid-task
+}
+
+function addArtifact(label, resultText) {
+  // Extract a saved-file path from an action result like "已写入：C:\x\y.md".
+  // Paths may contain spaces, so match quoted paths first, then unquoted ones
+  // up to a trailing punctuation boundary (not blanket \s, which truncates).
+  const text = String(resultText || '');
+  const quoted = /"([A-Za-z]:[\\/][^"\r\n]+)"/.exec(text);
+  const m = quoted || /([A-Za-z]:[\\/][^\r\n,;，；]+?)(?:\s|$|[,;，；])/.exec(text);
+  if (!m) return;
+  const p = m[1].trim().replace(/[.。]+$/, '');
+  const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+  const s = workSession();
+  if (!s) return;
+  if (!Array.isArray(s.artifacts)) s.artifacts = [];
+  if (s.artifacts.some((a) => a.path === p)) return;
+  s.artifacts.push({ name, path: p, at: Date.now(), label });
+  renderWorkPanel();
+  persistSessions();
+}
+
+function renderWorkPanel() {
+  const panel = document.getElementById('work-panel');
+  if (!panel) return;
+  const s = workSession();
+  const timeline = document.getElementById('wp-timeline');
+  const arts = document.getElementById('wp-artifacts');
+  const cnt = document.getElementById('wp-artifact-count');
+  const status = document.getElementById('wp-status');
+  if (!timeline || !arts) return;
+  const log = (s && s.workLog) || [];
+  const files = (s && s.artifacts) || [];
+  if (status) status.textContent = chatState.streaming ? '运行中…' : (log.length ? '就绪' : '');
+  if (cnt) cnt.textContent = files.length ? '(' + files.length + ')' : '';
+
+  timeline.innerHTML = '';
+  if (!log.length) {
+    timeline.innerHTML = '<div class="wp-empty">工具调用会显示在这里</div>';
+  } else {
+    log.slice(-40).forEach((e) => {
+      const row = document.createElement('div');
+      row.className = 'wp-event' + (e.ok === false ? ' is-error' : '');
+      const time = new Date(e.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      row.textContent = time + '  ' + (e.icon || '•') + ' ' + e.label + (e.detail ? ' · ' + String(e.detail).slice(0, 40) : '');
+      timeline.appendChild(row);
+    });
+    timeline.scrollTop = timeline.scrollHeight;
+  }
+
+  arts.innerHTML = '';
+  if (!files.length) {
+    arts.innerHTML = '<div class="wp-empty">生成的文件会出现在这里</div>';
+  } else {
+    files.slice().reverse().forEach((f) => {
+      const row = document.createElement('button');
+      row.className = 'wp-artifact';
+      row.title = f.path;
+      const nm = document.createElement('span');
+      nm.className = 'wp-artifact-name';
+      nm.textContent = '📄 ' + f.name;
+      row.appendChild(nm);
+      row.addEventListener('click', async () => {
+        // Use the guarded open-path channel (blocks .exe/.bat/.ps1/...), never
+        // the raw assistantAction('open_path') which bypasses that blacklist.
+        try {
+          if (ML.openPath) await ML.openPath(f.path);
+          else if (ML.assistantAction) await ML.assistantAction('open_path', f.path);
+        } catch (e) { showToast(t('chat.error') + e.message); }
+      });
+      arts.appendChild(row);
+    });
+  }
+  panel.classList.remove('hidden');
 }
 
 function appendToolLog(wrap, icon, label, detail, resultText, ok) {
+  addWorkEvent(icon, label, detail, ok);
   let log = wrap.querySelector('.chat-tool-log');
   if (!log) {
     log = document.createElement('div');
@@ -3026,7 +3929,9 @@ async function executeToolCall(call, searchEnabled) {
   try {
     const key = call.kind === 'script' ? 'run_script' : call.key;
     const param = call.kind === 'script' ? '' : call.param;
-    const opts = call.kind === 'script' ? { script: call.script } : {};
+    const opts = call.kind === 'script'
+      ? { script: call.script }
+      : (call.content !== undefined ? { content: call.content } : {});
     const r = await ML.assistantAction(key, param, opts);
     if (!r) return { ok: false, result: '工具无返回', history: '' };
     if (r.canceled) return { ok: false, result: '你取消了操作', history: '' };
@@ -3074,6 +3979,8 @@ async function sendChatMessage() {
   const searchEnabled = !!(webToggle && webToggle.checked);
 
   const epoch = ++chatState.sendEpoch;
+  streamBubble = null; // fresh request: re-bind on the first delta
+  streamThinkCollapsed = false;
   chatState.streaming = true;
   chatState.pending = true;
   el.chatSend.disabled = true;
@@ -3082,14 +3989,50 @@ async function sendChatMessage() {
   const sysParts = [];
   const workCtx = buildWorkContext(searchEnabled);
   if (workCtx) sysParts.push(workCtx);
+  // Knowledge base retrieval: inject relevant local document chunks for the
+  // user's latest question. Purely local, no external embedding service.
+  if (ML.kbRetrieve) {
+    try {
+      const lastUser = [...chatState.history].reverse().find((m) => m.role === 'user');
+      const question = lastUser ? String(lastUser.content || '') : '';
+      const plainQuestion = question.replace(/\[\[(SEARCH|ACTION|SCRIPT):[\s\S]*?\]\]/g, '').trim();
+      if (plainQuestion) {
+        const kb = await ML.kbRetrieve(plainQuestion, 4);
+        if (kb && kb.ok && kb.context) {
+          sysParts.push('以下是从本地知识库检索到的资料，回答时优先参考并注明出处；若与问题无关请忽略：\n\n' + kb.context);
+        }
+      }
+    } catch (_) { /* KB optional; never block chat */ }
+  }
   let workingHistory = sysParts.length
     ? [{ role: 'system', content: sysParts.join('\n\n') }].concat(chatState.history)
     : chatState.history.slice();
+
+  // Attach pending images to the last user turn in OpenAI multimodal format:
+  // { role:'user', content:[{type:'text'},{type:'image_url',...}] }.
+  // Only the actual request copy is modified — saved history stays text-only.
+  // Snapshot the images consumed by THIS request. The user can attach more
+  // images while it streams; clearing the whole array at the end silently
+  // discarded those new attachments.
+  const sentImages = pendingImages.slice();
+  if (sentImages.length) {
+    for (let i = workingHistory.length - 1; i >= 0; i--) {
+      if (workingHistory[i].role === 'user') {
+        const parts = [{ type: 'text', text: String(workingHistory[i].content || '') }];
+        for (const img of sentImages) {
+          parts.push({ type: 'image_url', image_url: { url: img.url } });
+        }
+        workingHistory[i] = { role: 'user', content: parts };
+        break;
+      }
+    }
+  }
 
   let finalContent = '';
   let finalError = '';
   let aborted = false;
   let interrupted = false;
+  let myReqId = ''; // last request id this generation issued (for stale guards)
   const allSources = [];
 
   try {
@@ -3098,10 +4041,15 @@ async function sendChatMessage() {
       finalError = t('chat.noBackend');
     } else {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-        if (!chatState.pending) { interrupted = true; break; }
+        // A stale generation (Stop + new send) must not continue into another
+        // tool round: it would overwrite the new request's reqId and execute
+        // tools the user already cancelled. Check the epoch BEFORE touching
+        // any shared state or issuing a new request.
+        if (epoch !== chatState.sendEpoch || !chatState.pending) { interrupted = true; break; }
         bubble.textContent = '';
         const reqId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
-        chatState.reqId = reqId;
+        myReqId = reqId;
+        if (epoch === chatState.sendEpoch) chatState.reqId = reqId;
         const opts = {
           temperature: Number(el.chatTemp.value),
           ctx: Number(el.chatCtx.value),
@@ -3115,26 +4063,52 @@ async function sendChatMessage() {
           // external backends have their own CUDA setup and bypass our driver
           // gate + OOM ladder (that caused bogus "显存不足" on old drivers).
           const isLocal = (chatState.localModels || []).some((m) => m.path === chatState.model);
+          const backendSel = document.getElementById('chat-backend-pref');
+          const backendVal = (backendSel && backendSel.value) || chatState.backend || '';
+          // Remember which transport is actually in flight so Stop can abort
+          // the right request. Provider chats used to be wrongly aborted via
+          // engineAbort (id not found there) and kept generating + billing.
           if (modelTransportOverride) {
+            chatState.transport = 'override';
             r = await modelTransportOverride(workingHistory, opts);
+          } else if (backendVal.indexOf('provider:') === 0 && ML.providerChat) {
+            // Cloud / third-party provider: key stays in the main process.
+            chatState.transport = 'provider';
+            r = await ML.providerChat(backendVal.slice('provider:'.length), workingHistory, opts);
           } else if (isLocal) {
+            chatState.transport = 'engine';
             r = await ML.engineChat(workingHistory, opts);
           } else if (chatState.backend) {
+            chatState.transport = 'chat';
             r = await ML.chatSend(chatState.backend, chatState.model, workingHistory, opts);
           } else {
+            chatState.transport = 'engine';
             r = await ML.engineChat(workingHistory, opts);
           }
         } catch (e) {
           r = { ok: false, error: e.message };
         }
-        chatState.reqId = '';
+        // A stopped request can resolve AFTER the user sent a new message.
+        // Clearing reqId unconditionally here wiped the new request's id, so
+        // every subsequent delta was dropped by the strict reqId guard and the
+        // new bubble stayed blank. Only clear our own id.
+        if (chatState.reqId === myReqId) chatState.reqId = '';
         if (!r.ok) { finalError = friendlyEngineError({ message: r.error || t('chat.unknown') }); break; }
-        if (r.aborted) { aborted = true; break; }
+        if (r.aborted) {
+          aborted = true;
+          // Engine/chat abort responses carry the full accumulated buffer.
+          // Capture it here so the final render can flush the last delta that
+          // arrived after Stop cleared `streaming`. Strip tool markers just
+          // like the normal path — otherwise raw [[SEARCH:]]/[[SCRIPT:]] text
+          // is saved to history and replayed to the model next turn.
+          finalContent = parseToolCalls(String(r.content || '')).clean;
+          break;
+        }
 
         const raw = r.content || '';
         const parsed = parseToolCalls(raw);
         finalContent = parsed.clean;
-        if (!chatState.pending) { interrupted = true; break; }
+        if (epoch !== chatState.sendEpoch || !chatState.pending) { interrupted = true; break; }
         if (!parsed.calls.length || round === MAX_TOOL_ROUNDS) {
           if (parsed.calls.length) {
             appendToolLog(wrap, '⏹', '达到工具调用上限', '', '已停止继续调用工具，下面是当前回答', false);
@@ -3150,9 +4124,13 @@ async function sendChatMessage() {
           const res = await executeToolCall(call, searchEnabled);
           resNode.textContent = res.result;
           resNode.classList.toggle('is-error', !res.ok);
+          // Successful file writes become clickable artifacts in the work panel.
+          if (res.ok && call && (call.key === 'write_file' || call.key === 'create_file')) {
+            addArtifact(TOOL_LABELS[call.key] || '写入文件', res.result || '');
+          }
           if (res.results && res.results.length) allSources.push(...res.results);
           if (res.history) toolMessages.push({ role: 'user', content: res.history });
-          if (!chatState.pending) { interrupted = true; break; }
+          if (epoch !== chatState.sendEpoch || !chatState.pending) { interrupted = true; break; }
         }
         workingHistory = workingHistory.concat(toolMessages);
         if (interrupted) break;
@@ -3169,49 +4147,84 @@ async function sendChatMessage() {
     chatState.pending = false;
     chatState.streaming = false;
     chatState.reqId = '';
+    chatState.transport = '';
+    // Only drop the images actually sent with this generation; keep any the
+    // user attached while it was streaming for the next message.
+    if (sentImages.length) {
+      pendingImages = pendingImages.filter((img) => !sentImages.includes(img));
+      renderPendingImages();
+    }
     el.chatSend.disabled = false;
     el.chatStop.classList.add('hidden');
   }
 
   const partial = (bubble.textContent || '').trim();
   if (finalError) {
-    bubble.textContent = finalError;
-    bubble.classList.add('chat-error');
+    if (isCurrent) { bubble.textContent = finalError; bubble.classList.add('chat-error'); }
   } else if (aborted || interrupted) {
-    const keep = partial || finalContent;
-    if (keep) {
+    // Abort returns authoritative content (engine/chat both return the full
+    // buffer). Prefer it over the DOM text so the last flushed delta — which
+    // arrived after `streaming` was cleared by Stop — is never lost.
+    const keep = parseToolCalls(finalContent || partial).clean;
+    if (keep && isCurrent) {
       renderAssistantContent(bubble, keep);
       chatState.history.push({ role: 'assistant', content: keep });
     }
-  } else {
+  } else if (isCurrent) {
     renderAssistantContent(bubble, finalContent);
     if (finalContent) chatState.history.push({ role: 'assistant', content: finalContent });
   }
-  if (allSources.length) attachSearchSources(bubble, allSources);
-  persistSessions();
-  renderChatSessions();
-  el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+  // History, persistence and side effects are strictly current-generation only:
+  // a stale request must never append text or overwrite the saved session.
+  if (isCurrent) {
+    if (allSources.length) attachSearchSources(bubble, allSources);
+    persistSessions();
+    renderChatSessions();
+    el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+  }
 }
 
 // 流式增量（正文）
-ML.onChatDelta(({ delta }) => {
+// Main process batches tokens into ~60fps chunks; here we avoid two DOM
+// queries and a forced layout read on every single delta.
+let streamBubble = null;
+let streamThinkCollapsed = false;
+let streamScrollQueued = false;
+ML.onChatDelta(({ delta, reqId }) => {
   if (!delta) return;
-  // Guard: deltas that arrive after the request already resolved would duplicate
-  // text (the final content already contains them).
+  // Guard: a stopped/old request's buffered deltas may flush after the user
+  // already started a new message. Bind each delta to its request id so stale
+  // text can never leak into the new answer's bubble.
   if (!chatState.streaming) return;
-  const bubbles = el.chatMessages.querySelectorAll('.chat-msg.assistant .chat-bubble');
-  if (!bubbles.length) return;
-  const last = bubbles[bubbles.length - 1];
-  last.textContent += delta;
-  // Once real answer text arrives, collapse the thinking block.
-  const blocks = el.chatMessages.querySelectorAll('.chat-thinking-block');
-  if (blocks.length) blocks[blocks.length - 1].open = false;
-  el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+  // Strict matching: an empty reqId means "no active request" (Stop cleared
+  // it), so drop the delta. A stale request's final flush used to slip into
+  // the next answer during the KB/engine await window.
+  if (!chatState.reqId || reqId !== chatState.reqId) return;
+  if (!streamBubble || !streamBubble.isConnected) {
+    const bubbles = el.chatMessages.querySelectorAll('.chat-msg.assistant .chat-bubble');
+    if (!bubbles.length) return;
+    streamBubble = bubbles[bubbles.length - 1];
+  }
+  streamBubble.textContent += delta;
+  // Collapse the thinking block once real answer text starts arriving.
+  if (!streamThinkCollapsed) {
+    const blocks = el.chatMessages.querySelectorAll('.chat-thinking-block');
+    if (blocks.length) blocks[blocks.length - 1].open = false;
+    streamThinkCollapsed = true;
+  }
+  if (!streamScrollQueued) {
+    streamScrollQueued = true;
+    requestAnimationFrame(() => {
+      streamScrollQueued = false;
+      el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+    });
+  }
 });
 
 // 流式增量（思考过程）
-ML.onChatReasoning(({ delta }) => {
+ML.onChatReasoning(({ delta, reqId }) => {
   if (!delta || !chatState.streaming) return;
+  if (!chatState.reqId || reqId !== chatState.reqId) return;
   const node = chatState.reasoningNode;
   if (!node) return;
   node.textContent += delta;
@@ -3238,22 +4251,43 @@ el.chatStop.addEventListener('click', async () => {
   // Kill the actual HTTP request so the model stops generating on the GPU.
   // The in-flight sendChatMessage resolves with {aborted:true} shortly after.
   const reqId = chatState.reqId;
+  const transport = chatState.transport;
   chatState.reqId = '';
+  chatState.transport = '';
   if (reqId) {
     try {
-      if (chatState.backend) await ML.chatAbort(reqId);
-      else await ML.engineAbort(reqId);
+      // Route by the transport that actually started this request. Provider
+      // chats register in chat.js's request map (via chat-abort), not engine's.
+      if (transport === 'engine') await ML.engineAbort(reqId);
+      else if (transport === 'override') {
+        // Custom transport owns its own cancellation; best-effort both maps.
+        await ML.chatAbort(reqId).catch(() => {});
+        await ML.engineAbort(reqId).catch(() => {});
+      } else await ML.chatAbort(reqId);
     } catch (e) { /* request may already have finished */ }
   }
   showToast(t('chat.stopping'));
 });
-el.chatModelSelect.addEventListener('change', () => {
+el.chatModelSelect.addEventListener('change', async () => {
   chatState.model = el.chatModelSelect.value;
   // Switching to an external backend model? keep backend selection consistent.
   const isLocal = chatState.localModels.some((m) => m.path === chatState.model);
   if (isLocal) chatState.backend = null;
   else if (!chatState.backend && chatState.models.some((m) => m.name === chatState.model)) {
     chatState.backend = chatState.backends.find((b) => b.models.some((m) => m.name === chatState.model))?.key || null;
+  }
+  // Pre-warm a local GGUF on selection so the first message is instant.
+  // Engine load takes ~4-5s; doing it here (while the user types) removes
+  // that stall from the first send — this was a big cause of "4秒才开始".
+  if (isLocal) {
+    const m = chatState.localModels.find((x) => x.path === chatState.model);
+    if (m) {
+      const running = await ML.engineDetect().catch(() => null);
+      if (!running || !running.status || running.status.model !== m.path) {
+        // Fire and forget: don't block the UI; status bar updates on completion.
+        launchEngineWith(m).catch(() => {});
+      }
+    }
   }
 });
 el.chatTemp.addEventListener('input', () => {
@@ -3293,8 +4327,84 @@ const importBtn = document.getElementById('btn-import-gguf');
 if (importBtn) importBtn.addEventListener('click', importGgufFiles);
 const attachBtn = document.getElementById('btn-chat-attach');
 if (attachBtn) attachBtn.addEventListener('click', attachContextFiles);
+
+// ---- Vision: attach images for multimodal models (needs mmproj configured) ----
+let pendingImages = [];
+function renderPendingImages() {
+  const bar = document.getElementById('chat-context-bar');
+  if (!bar) return;
+  // Only render our chips here; document chips are handled by renderContextBar.
+  let chipBox = document.getElementById('chat-image-chips');
+  if (!pendingImages.length) { if (chipBox) chipBox.remove(); return; }
+  if (!chipBox) {
+    chipBox = document.createElement('div');
+    chipBox.id = 'chat-image-chips';
+    chipBox.className = 'chat-image-chips';
+    bar.parentElement.insertBefore(chipBox, bar.nextSibling);
+  }
+  chipBox.innerHTML = '';
+  pendingImages.forEach((img, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'chat-image-chip';
+    const thumb = document.createElement('img');
+    thumb.src = img.url;
+    thumb.alt = img.name;
+    chip.appendChild(thumb);
+    const label = document.createElement('span');
+    label.textContent = img.name;
+    chip.appendChild(label);
+    const x = document.createElement('button');
+    x.textContent = '×';
+    x.title = '移除图片';
+    x.addEventListener('click', () => { pendingImages.splice(i, 1); renderPendingImages(); });
+    chip.appendChild(x);
+    chipBox.appendChild(chip);
+  });
+}
+const imageBtn = document.getElementById('btn-chat-image');
+if (imageBtn) imageBtn.addEventListener('click', async () => {
+  if (!ML.pickChatImages) { showToast('当前版本不支持图片输入'); return; }
+  try {
+    const r = await ML.pickChatImages();
+    if (r && r.canceled) return;
+    if (r && r.ok && r.images && r.images.length) {
+      pendingImages = pendingImages.concat(r.images).slice(0, 6);
+      renderPendingImages();
+      showToast('已附加 ' + r.images.length + ' 张图片（发送时随消息一起提交）');
+      el.chatInput.focus();
+    } else if (r && r.error) showToast('读取图片失败：' + r.error);
+  } catch (e) { showToast('读取图片失败：' + e.message); }
+});
 const exportBtn = document.getElementById('btn-chat-export');
-if (exportBtn) exportBtn.addEventListener('click', exportChat);
+const exportMenu = document.getElementById('export-menu');
+if (exportBtn) exportBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (exportMenu) exportMenu.classList.toggle('hidden');
+});
+if (exportMenu) {
+  exportMenu.querySelectorAll('button[data-format]').forEach((b) => {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      exportMenu.classList.add('hidden');
+      exportChat(b.getAttribute('data-format'));
+    });
+  });
+  document.addEventListener('click', () => exportMenu.classList.add('hidden'));
+}
+
+initNotesUI();
+
+// ---- Work panel collapse ----
+const wpToggle = document.getElementById('wp-toggle');
+const workPanel = document.getElementById('work-panel');
+if (wpToggle && workPanel) {
+  wpToggle.addEventListener('click', () => {
+    const body = document.getElementById('wp-body');
+    const collapsed = workPanel.classList.toggle('collapsed');
+    wpToggle.textContent = collapsed ? '‹' : '›';
+    if (body) body.classList.toggle('hidden', collapsed);
+  });
+}
 const modeSel = document.getElementById('chat-mode');
 if (modeSel) modeSel.addEventListener('change', () => { chatState.mode = modeSel.value; });
 
@@ -3315,6 +4425,7 @@ document.getElementById('btn-chat-new').addEventListener('click', () => {
   renderContextBar();
   renderChatSessions();
   renderHistoryMessages();
+  renderWorkPanel();
   persistSessions(true);
 });
 
@@ -3374,6 +4485,7 @@ function goToTools(anchorId) {
 async function initToolsView() {
   if (!toolsInited) {
     toolsInited = true;
+    renderAiToolbox(); // cards must exist before bindToolsEvents wires .tool-example
     bindToolsEvents();
   }
   await renderSoftwareGrid(document.getElementById('software-search')?.value || '');
@@ -3403,7 +4515,8 @@ function bindToolsEvents() {
   document.querySelectorAll('.tool-example').forEach((btn) => {
     btn.addEventListener('click', () => {
       goToChatWithPrompt(btn.getAttribute('data-chat-prompt') || '',
-        btn.getAttribute('data-chat-web') === '1');
+        btn.getAttribute('data-chat-web') === '1',
+        btn.getAttribute('data-mode'));
     });
   });
 
@@ -3533,3 +4646,209 @@ async function runToolSearch() {
     box.textContent = t('chat.error') + e.message;
   }
 }
+
+// ===== Product layer: update notice / feedback / opt-in telemetry / onboarding =====
+(function initProductLayer() {
+  // --- Update notice -----------------------------------------------------
+  const updateStatus = document.getElementById('update-status');
+  function renderUpdate(r) {
+    if (!updateStatus) return;
+    if (!r || r.error && !r.current) { updateStatus.textContent = '暂时无法检查更新（离线？），稍后再试即可。'; return; }
+    if (r.hasUpdate) {
+      updateStatus.innerHTML = '发现新版本 <b>v' + (r.latest || '') + '</b>（当前 v' + (r.current || '') + '）。只提示不强制，可点下方按钮查看。';
+    } else {
+      updateStatus.textContent = '当前已是最新版本 v' + (r.current || '') + '。';
+    }
+  }
+  async function checkUpdate(force) {
+    if (updateStatus) updateStatus.textContent = '检查中...';
+    try { renderUpdate(await ML.updateCheck(force)); }
+    catch (e) { if (updateStatus) updateStatus.textContent = '检查失败：' + e.message; }
+  }
+  const updBtn = document.getElementById('update-check-btn');
+  if (updBtn) updBtn.addEventListener('click', () => checkUpdate(true));
+  const updOpen = document.getElementById('update-open-btn');
+  if (updOpen) updOpen.addEventListener('click', () => ML.updateOpenPage());
+  if (ML.onUpdateAvailable) {
+    ML.onUpdateAvailable((r) => {
+      renderUpdate(r);
+      showToast('发现新版本 v' + (r.latest || '') + '，可在设置 → 版本与更新 查看');
+    });
+  }
+  if (updateStatus) checkUpdate(false);
+
+  // --- Feedback ----------------------------------------------------------
+  const issueBtn = document.getElementById('feedback-issue-btn');
+  if (issueBtn) issueBtn.addEventListener('click', () => ML.openExternal('https://github.com/i713650HX/modellodge/issues/new/choose'));
+  const guideBtn = document.getElementById('feedback-guide-btn');
+  if (guideBtn) guideBtn.addEventListener('click', () => { if (typeof openGuide === 'function') openGuide(); });
+  const diagBtn = document.getElementById('feedback-diagnostics-btn');
+  if (diagBtn) diagBtn.addEventListener('click', () => { if (btnDiagnostics) btnDiagnostics.click(); });
+
+  // --- Opt-in telemetry --------------------------------------------------
+  const telStatus = document.getElementById('telemetry-status');
+  const telEnabled = document.getElementById('telemetry-enabled');
+  async function refreshTelemetry() {
+    try {
+      const s = await ML.telemetryStatus();
+      if (telEnabled) telEnabled.checked = !!s.enabled;
+      if (telStatus) {
+        const counts = Object.keys(s.counters || {}).length
+          ? Object.entries(s.counters).map(([k, v]) => k + ': ' + v).join('  ')
+          : '暂无记录';
+        telStatus.textContent = (s.enabled ? '已开启' : '已关闭（默认）') + ' · ' + counts;
+      }
+    } catch (e) { if (telStatus) telStatus.textContent = '读取失败：' + e.message; }
+  }
+  const telSave = document.getElementById('telemetry-save-btn');
+  if (telSave) telSave.addEventListener('click', async () => {
+    try { await ML.telemetryConfigure({ enabled: !!(telEnabled && telEnabled.checked) }); showToast('遥测开关已保存'); }
+    catch (e) { showToast('保存失败：' + e.message); }
+    refreshTelemetry();
+  });
+  const telExport = document.getElementById('telemetry-export-btn');
+  if (telExport) telExport.addEventListener('click', async () => {
+    try {
+      const r = await ML.telemetryExport();
+      showToast(r.ok ? ('统计已保存到桌面：' + r.path) : ('失败：' + r.error));
+    } catch (e) { showToast('失败：' + e.message); }
+  });
+  const telClear = document.getElementById('telemetry-clear-btn');
+  if (telClear) telClear.addEventListener('click', async () => {
+    if (!window.confirm('清空本机所有匿名失败计数？此操作不可撤销。')) return;
+    await ML.telemetryClear(); refreshTelemetry(); showToast('计数已清空');
+  });
+  refreshTelemetry();
+
+  // --- First-run onboarding (three steps) -------------------------------
+  const onboardModal = document.getElementById('onboarding-modal');
+  if (!onboardModal) return;
+  let onboardStep = 1;
+  function gotoStep(n) {
+    onboardStep = n;
+    for (let i = 1; i <= 3; i++) {
+      const el = document.getElementById('onboarding-step-' + i);
+      if (el) el.classList.toggle('hidden', i !== n);
+      const dot = onboardModal.querySelector('.onboarding-dot[data-step="' + i + '"]');
+      if (dot) dot.classList.toggle('active', i === n);
+    }
+    const prev = document.getElementById('onboarding-prev');
+    const next = document.getElementById('onboarding-next');
+    const done = document.getElementById('onboarding-done');
+    if (prev) prev.classList.toggle('hidden', n === 1);
+    if (next) next.classList.toggle('hidden', n === 3);
+    if (done) done.classList.toggle('hidden', n !== 3);
+    if (n === 2) loadOnboardingCurated();
+  }
+  async function finishOnboarding() {
+    try {
+      const settings = await ML.loadSettings();
+      settings.onboardingDone = true;
+      await ML.saveSettings(settings);
+    } catch (_) {}
+    onboardModal.classList.add('hidden');
+  }
+  async function loadOnboardingCurated() {
+    const box = document.getElementById('onboarding-curated');
+    if (!box) return;
+    try {
+      const r = await ML.curatedModels('小显存', 6);
+      if (!r || !r.ok || !r.models || !r.models.length) { box.textContent = '暂无推荐，可到下载页搜索。'; return; }
+      box.innerHTML = '';
+      r.models.slice(0, 3).forEach((m) => {
+        const btn = document.createElement('button');
+        btn.className = 'secondary-btn small-btn curated-chip';
+        btn.textContent = (m.label || m.id || '').slice(0, 40);
+        btn.title = '点击查看详情并下载';
+        btn.addEventListener('click', () => {
+          finishOnboarding();
+          const dv = document.querySelector('.nav-item[data-view="download"]');
+          if (dv) dv.click();
+          const repo = (m.hf && m.hf.repo) || (m.ms && m.ms.repo) || m.repo || '';
+          if (!repo || typeof openModelDetail !== 'function') return;
+          try { if (el.hfSearchInput) el.hfSearchInput.value = (m.name || '').split(' ')[0]; } catch (_) {}
+          openModelDetail({ id: repo, name: repo.split('/').pop(), author: repo.split('/')[0], source: 'mirror' });
+          showToast('推荐：' + m.name + '（进入后选 ' + m.quant + '）');
+        });
+        box.appendChild(btn);
+      });
+    } catch (e) { box.textContent = '加载失败：' + e.message; }
+  }
+  const obNext = document.getElementById('onboarding-next');
+  if (obNext) obNext.addEventListener('click', () => gotoStep(Math.min(3, onboardStep + 1)));
+  const obPrev = document.getElementById('onboarding-prev');
+  if (obPrev) obPrev.addEventListener('click', () => gotoStep(Math.max(1, onboardStep - 1)));
+  const obDone = document.getElementById('onboarding-done');
+  if (obDone) obDone.addEventListener('click', finishOnboarding);
+  const obSkip = document.getElementById('onboarding-skip');
+  if (obSkip) obSkip.addEventListener('click', finishOnboarding);
+  const obAddFolder = document.getElementById('onboarding-add-folder');
+  if (obAddFolder) obAddFolder.addEventListener('click', async () => {
+    if (typeof addFolder === 'function') await addFolder();
+    const res = document.getElementById('onboarding-folder-result');
+    if (res) res.textContent = '文件夹已添加，点「刷新列表」即可看到模型。';
+  });
+  const obGoDl = document.getElementById('onboarding-go-download');
+  if (obGoDl) obGoDl.addEventListener('click', () => {
+    finishOnboarding();
+    const dv = document.querySelector('.nav-item[data-view="download"]');
+    if (dv) dv.click();
+  });
+  const obCudaDl = document.getElementById('onboarding-cuda-download');
+  if (obCudaDl) obCudaDl.addEventListener('click', async () => {
+    const res = document.getElementById('onboarding-cuda-result');
+    if (res) res.textContent = '已开始下载，完成后到 设置 → CUDA 组件 点「导入组件包」。';
+    try { await ML.cudaPackDownload(); } catch (e) { if (res) res.textContent = '失败：' + e.message; }
+  });
+  const obCudaSet = document.getElementById('onboarding-cuda-settings');
+  if (obCudaSet) obCudaSet.addEventListener('click', () => { finishOnboarding(); if (typeof openSettings === 'function') openSettings(); });
+
+  // Show only on first run.
+  ML.loadSettings().then((s) => {
+    if (!s || !s.onboardingDone) { onboardModal.classList.remove('hidden'); gotoStep(1); }
+  }).catch(() => { onboardModal.classList.remove('hidden'); gotoStep(1); });
+})();
+
+// ===== Crash reports: local records + user-consented send =====
+(function initCrashReports() {
+  const box = document.getElementById('crash-status');
+  async function refreshCrash() {
+    try {
+      const r = await ML.crashList();
+      const list = (r && r.reports) || [];
+      if (box) {
+        if (!list.length) {
+          box.textContent = '没有崩溃记录。';
+        } else {
+          const last = list[0];
+          box.textContent = '本地有 ' + list.length + ' 条崩溃记录（最近：' +
+            (last.type || 'error') + ' · ' + String(last.time || '').slice(0, 10) + '）。' +
+            '发送前可在 Issue 草稿里检查全部内容。';
+        }
+      }
+    } catch (e) { if (box) box.textContent = '读取失败：' + e.message; }
+  }
+  const sendBtn = document.getElementById('crash-send-btn');
+  if (sendBtn) sendBtn.addEventListener('click', async () => {
+    if (!window.confirm('将打开一个预填好的 GitHub Issue（内容已脱敏，不含对话/路径/模型名）。请你在浏览器里检查后自己点提交——不会自动发送。继续？')) return;
+    try {
+      const r = await ML.crashOpenIssue(null);
+      if (r && r.ok) showToast('已在浏览器打开 Issue 草稿，请检查后提交');
+      else showToast('打开失败：' + (r && r.error || '未知错误'));
+    } catch (e) { showToast('失败：' + e.message); }
+  });
+  const clearBtn = document.getElementById('crash-clear-btn');
+  if (clearBtn) clearBtn.addEventListener('click', async () => {
+    if (!window.confirm('清空本机所有崩溃记录？未发送的报告也会一并删除。继续？')) return;
+    await ML.crashClear(); refreshCrash(); showToast('崩溃记录已清空');
+  });
+  refreshCrash();
+
+  // If the previous session ended abnormally, offer — never force — to send.
+  if (ML.onCrashFound) {
+    ML.onCrashFound(() => {
+      showToast('上次运行异常退出，已在本地生成崩溃报告（设置 → 崩溃报告 可查看/发送）');
+      refreshCrash();
+    });
+  }
+})();
