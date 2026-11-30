@@ -159,6 +159,10 @@ contextBridge.exposeInMainWorld('api', {
   crashOpenIssue: (ids) => ipcRenderer.invoke('crash-open-issue', ids),
   onCrashFound: (callback) => listen('crash-found', callback),
 
+  // In-app feedback window: local preview + user-consented Issue draft
+  feedbackPreview: (payload) => ipcRenderer.invoke('feedback-preview', payload),
+  feedbackOpenIssue: (payload) => ipcRenderer.invoke('feedback-open-issue', payload),
+
   // menu events from main process — use the same dedup wrapper as other
   // listeners so a re-init can't stack callbacks (double dialogs, etc.).
   onMenu: (callback) => {
