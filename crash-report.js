@@ -1,0 +1,173 @@
+// crash-report.js — user-consented crash reports (NOT covert telemetry).
+//
+// Principles:
+//   1. Crashes are ALWAYS recorded locally (structured + sanitized) — local
+//      logging is not a privacy issue and is needed to diagnose anything.
+//   2. Nothing is ever uploaded automatically. The user must explicitly click
+//      "send" — this opens a pre-filled GitHub Issue they review and submit.
+//   3. Sanitization strips usernames, home paths, tokens, and any obvious
+//      secrets before a report is stored, so even a hand-copied report is safe.
+//   4. No prompts, model names, file contents, hardware IDs, or IPs are kept.
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const ISSUE_URL = 'https://github.com/i713650HX/modellodge/issues/new';
+const MAX_REPORTS = 12;
+
+let crashDir = '';
+let version = '';
+let runningMarker = '';
+let knownSecrets = [];
+
+// Main process supplies the decrypted values of every stored credential.
+// Exact-string redaction catches custom provider keys that no regex can know.
+function setSecretValues(values) {
+  knownSecrets = (Array.isArray(values) ? values : [])
+    .map((v) => String(v || '').trim())
+    .filter((v) => v.length >= 6);
+}
+
+function init(userDataDir, appVersion) {
+  crashDir = path.join(userDataDir, 'crashes');
+  version = String(appVersion || '');
+  runningMarker = path.join(crashDir, '.running');
+  try { fs.mkdirSync(crashDir, { recursive: true }); } catch (e) {}
+
+  // Detect an abnormal exit from the previous session: the marker is written
+  // on every start and removed on a clean quit. If it is still there, the last
+  // run was killed (force-quit, OS crash, power loss).
+  let abnormal = false;
+  try { abnormal = fs.existsSync(runningMarker); } catch (e) {}
+  try { fs.writeFileSync(runningMarker, String(Date.now()), 'utf8'); } catch (e) {}
+
+  prune();
+  if (abnormal) {
+    record('abnormal-exit', { message: '上次运行非正常退出（进程被强制结束或系统崩溃）' });
+  }
+  return { abnormalExit: abnormal };
+}
+
+function cleanExit() {
+  try { fs.unlinkSync(runningMarker); } catch (e) {}
+}
+
+function sanitize(value) {
+  let s = value == null ? '' : String(value);
+  // Windows / macOS / Linux user profile paths -> placeholder.
+  s = s.replace(/[A-Za-z]:\\Users\\[^\\"'\s]+/gi, 'C:\\Users\\<USER>');
+  s = s.replace(/\/Users\/[^/"'\s]+/g, '/Users/<USER>');
+  s = s.replace(/\/home\/[^/"'\s]+/g, '/home/<USER>');
+  // Exact stored credentials (any shape), then a long high-entropy fallback.
+  for (const sec of knownSecrets) {
+    if (sec && s.indexOf(sec) >= 0) s = s.split(sec).join('<REDACTED>');
+  }
+  s = s.replace(/\b[A-Za-z0-9_\-]{32,}\b/g, '<REDACTED>');
+  // Tokens / keys of common shapes.
+  s = s.replace(/\bhf_[A-Za-z0-9]{8,}/g, '<TOKEN>');
+  s = s.replace(/\bsk-[A-Za-z0-9]{8,}/g, '<TOKEN>');
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}/gi, 'Bearer <TOKEN>');
+  s = s.replace(/(api[_-]?key|token|password)\s*[:=]\s*["']?[A-Za-z0-9._\-]{6,}/gi, '$1=<REDACTED>');
+  // Cap size so a runaway stack cannot bloat the bundle.
+  return s.slice(0, 8000);
+}
+
+function record(type, info) {
+  try {
+    const err = info && (info.error || info.err);
+    const message = sanitize(
+      (info && info.message) || (err && err.message) || (typeof info === 'string' ? info : '')
+    );
+    const stack = sanitize((err && (err.stack || String(err))) || (info && info.stack) || '');
+    const report = {
+      id: 'crash-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      time: new Date().toISOString(),
+      type: sanitize(type || 'error').slice(0, 40),
+      version,
+      platform: os.platform(),
+      arch: os.arch(),
+      message: message.slice(0, 1000),
+      stack: stack.slice(0, 6000),
+      reported: false,
+    };
+    fs.writeFileSync(path.join(crashDir, report.id + '.json'), JSON.stringify(report, null, 2), 'utf8');
+    prune();
+    return report;
+  } catch (e) { return null; }
+}
+
+function prune() {
+  try {
+    const files = fs.readdirSync(crashDir)
+      .filter((f) => /^crash-.*\.json$/.test(f))
+      .map((f) => ({ name: f, mtime: fs.statSync(path.join(crashDir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const f of files.slice(MAX_REPORTS)) {
+      try { fs.unlinkSync(path.join(crashDir, f.name)); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+function list() {
+  try {
+    return fs.readdirSync(crashDir)
+      .filter((f) => /^crash-.*\.json$/.test(f))
+      .map((f) => {
+        try { return JSON.parse(fs.readFileSync(path.join(crashDir, f), 'utf8')); }
+        catch (e) { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => (b.time || '').localeCompare(a.time || ''));
+  } catch (e) { return []; }
+}
+
+function markReported(ids) {
+  try {
+    const set = new Set(Array.isArray(ids) ? ids : []);
+    for (const r of list()) {
+      if (!set.has(r.id)) continue;
+      const p = path.join(crashDir, r.id + '.json');
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      j.reported = true;
+      fs.writeFileSync(p, JSON.stringify(j, null, 2), 'utf8');
+    }
+  } catch (e) {}
+}
+
+function clear() {
+  try {
+    for (const f of fs.readdirSync(crashDir)) {
+      if (/^crash-.*\.json$/.test(f)) fs.unlinkSync(path.join(crashDir, f));
+    }
+  } catch (e) {}
+  return { ok: true };
+}
+
+// Build a pre-filled GitHub Issue URL. The user reviews and submits it —
+// this is explicit consent, not an automatic upload.
+function issueUrl(reports) {
+  const arr = Array.isArray(reports) ? reports : list();
+  const body = [
+    '### 崩溃报告（自动生成，已脱敏）',
+    '',
+    '请在提交前确认下面没有你的私人信息。',
+    '',
+    '```text',
+    arr.map((r) => [
+      '时间: ' + (r.time || ''),
+      '类型: ' + (r.type || ''),
+      '版本: ' + (r.version || ''),
+      '系统: ' + (r.platform || '') + ' ' + (r.arch || ''),
+      '信息: ' + (r.message || ''),
+      '堆栈:\n' + (r.stack || '(无)'),
+    ].join('\n')).join('\n\n---\n\n'),
+    '```',
+    '',
+    '复现步骤（请补充）:',
+    '1.',
+  ].join('\n');
+  const title = '[Crash] ' + ((arr[0] && arr[0].type) || '异常退出');
+  return ISSUE_URL + '?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body.slice(0, 16000));
+}
+
+module.exports = { init, cleanExit, record, list, markReported, clear, issueUrl, sanitize, setSecretValues, ISSUE_URL };
