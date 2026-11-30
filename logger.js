@@ -18,10 +18,13 @@ function ensureLogFile() {
   if (date !== currentDate || !currentPath) {
     currentDate = date;
     currentPath = path.join(LOG_DIR, 'modellodge-' + date + '.log');
+    try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (e) { /* safe */ }
+  }
+  // Rotation must be checked on EVERY flush, not only on date change. A long
+  // session with heavy downloads otherwise grew the daily log without bound.
+  if (currentPath) {
     try {
-      fs.mkdirSync(LOG_DIR, { recursive: true });
       if (fs.existsSync(currentPath) && fs.statSync(currentPath).size > MAX_SIZE) {
-        // append a rotated suffix instead of overwriting
         let i = 1;
         let rotated;
         do { rotated = currentPath.replace('.log', '-' + i + '.log'); i++; }
