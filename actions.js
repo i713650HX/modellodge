@@ -159,8 +159,12 @@ function runPowerShell(script) {
         stderr: trim(err),
       });
     };
-    child.stdout.on('data', (b) => { out += b.toString('utf8'); });
-    child.stderr.on('data', (b) => { err += b.toString('utf8'); });
+    // Decode as a stream: decoding each chunk independently splits multi-byte
+    // UTF-8 sequences (Chinese output) into replacement characters.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (s) => { out += s; });
+    child.stderr.on('data', (s) => { err += s; });
     child.on('error', (e) => {
       err += e.message;
       finish(-1, false);
@@ -219,6 +223,12 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
     }
     case 'open_path': {
       if (!param) return { ok: false, error: '没有给出路径' };
+      // Same executable blacklist as the guarded open-path IPC. A model's
+      // [[ACTION:open_path]] must not be able to launch arbitrary .exe/.bat/...
+      const ext = require('path').extname(String(param)).toLowerCase();
+      if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta'].includes(ext)) {
+        return { ok: false, error: '出于安全考虑，不允许直接打开可执行文件或脚本' };
+      }
       const err = await shell.openPath(param);
       return err ? { ok: false, error: err } : { ok: true, message: '已打开：' + param };
     }
@@ -265,7 +275,8 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
         title: key === 'write_file' ? '写入文件' : '保存文本文件',
         defaultPath: param || '新建文档.txt',
         filters: [
-          { name: '文本文件', extensions: ['txt', 'md', 'csv', 'json'] },
+          { name: '文档/数据', extensions: ['txt', 'md', 'csv', 'json', 'html', 'htm', 'xml', 'yaml', 'yml', 'log', 'sql', 'tsv'] },
+          { name: '代码', extensions: ['js', 'ts', 'py', 'css', 'java', 'go', 'rs', 'cpp', 'c', 'sh', 'ps1'] },
           { name: '所有文件', extensions: ['*'] },
         ],
       });
