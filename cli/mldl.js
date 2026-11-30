@@ -80,7 +80,9 @@ function die(zh, en) {
         (p) => {
           if (p.status === 'downloading' && p.total > 0) {
             const pct = Math.floor(p.loaded / p.total * 100);
-            if (pct !== lastPct && pct % 5 === 0) { lastPct = pct; process.stdout.write('\r  进度 ' + pct + '%  (' + (p.speed / 1024 / 1024).toFixed(1) + ' MB/s)'); }
+            // Refresh on every change: requiring an exact multiple of 5 meant
+            // fast downloads jumped 4->9->14% and printed nothing at all.
+            if (pct !== lastPct) { lastPct = pct; process.stdout.write('\r  进度 ' + pct + '%  (' + (p.speed / 1024 / 1024).toFixed(1) + ' MB/s)'); }
           } else if (p.status === 'stalled') {
             process.stdout.write('\r  连接停滞，重试 ' + (p.retry || '?') + '   ');
           }
