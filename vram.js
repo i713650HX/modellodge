@@ -37,6 +37,9 @@ async function detectNVIDIA() {
     if (!isFinite(totalMB) || totalMB <= 0) continue;
     gpus.push({
       name: parts[1],
+      // Keep the physical index: two identical cards (dual 4090/3090) used to
+      // collapse into one because dedup keyed only on name.
+      id: parts[0],
       vendor: 'NVIDIA',
       brand: detectBrand(parts[1]),
       vramBytes: Math.round(totalMB * 1024 * 1024),
@@ -62,7 +65,7 @@ async function detectAllCIM() {
         $name = (Get-ItemProperty -Path $path -Name DriverDesc -ErrorAction SilentlyContinue).DriverDesc
         $mem = (Get-ItemProperty -Path $path -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
         if ($name -and $mem) {
-          [PSCustomObject]@{ Name = $name; Vram = [uint64]$mem } | ConvertTo-Json -Compress
+          [PSCustomObject]@{ Name = $name; Vram = [uint64]$mem; Id = $p } | ConvertTo-Json -Compress
         }
       }
     }
@@ -79,6 +82,7 @@ async function detectAllCIM() {
       if (!isFinite(vram) || vram <= 0) continue;
       gpus.push({
         name: o.Name,
+        id: o.Id ? String(o.Id) : '', // registry subkey: unique per physical GPU
         vendor: detectBrand(o.Name).short,
         brand: detectBrand(o.Name),
         vramBytes: vram,
@@ -128,18 +132,25 @@ async function detectGPUs() {
       detectWMI(),
     ]);
 
-    // reliability priority: nvidia-smi (3) > registry QWORD (2) > WMI (1)
+    // reliability priority: nvidia-smi (3) > registry QWORD (2) > WMI (1).
+    // Group by (normalized) name, but keep ALL physical cards of that name
+    // from the most reliable source: keying by name alone dropped the 2nd card
+    // on dual-GPU machines, while keying by source+id would duplicate every
+    // card reported by two sources.
     const priority = { 'nvidia-smi': 3, 'registry-qword': 2, wmi: 1 };
-    const byName = new Map();
+    const byName = new Map(); // key -> { source, cards: [] }
 
     const add = (g) => {
       if (!g || !g.name) return;
-      // normalize name for dedup (case-insensitive, trim)
       const key = g.name.toLowerCase().replace(/\s+/g, ' ').trim();
-      const existing = byName.get(key);
       g.integrated = isIntegrated(g.name);
-      if (!existing || priority[g.source] > priority[existing.source]) {
-        byName.set(key, g);
+      const slot = byName.get(key);
+      if (!slot || priority[g.source] > priority[slot.source]) {
+        byName.set(key, { source: g.source, cards: [g] });
+      } else if (priority[g.source] === priority[slot.source]) {
+        // Same source, same name: keep each physical card (distinct index/id).
+        const seenId = g.id != null && g.id !== '' && slot.cards.some((c) => String(c.id) === String(g.id));
+        if (!seenId) slot.cards.push(g);
       }
     };
 
@@ -147,7 +158,7 @@ async function detectGPUs() {
     cim.forEach(add);
     wmi.forEach(add);
 
-    gpus = [...byName.values()];
+    gpus = [].concat(...[...byName.values()].map((s) => s.cards));
     // sort: discrete GPUs first (NVIDIA/AMD), then integrated; within group by VRAM desc
     gpus.sort((a, b) => {
       if (a.integrated !== b.integrated) return a.integrated ? 1 : -1;
