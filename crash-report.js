@@ -55,9 +55,11 @@ function cleanExit() {
 function sanitize(value) {
   let s = value == null ? '' : String(value);
   // Windows / macOS / Linux user profile paths -> placeholder.
-  s = s.replace(/[A-Za-z]:\\Users\\[^\\"'\s]+/gi, 'C:\\Users\\<USER>');
-  s = s.replace(/\/Users\/[^/"'\s]+/g, '/Users/<USER>');
-  s = s.replace(/\/home\/[^/"'\s]+/g, '/home/<USER>');
+  // Accept mixed/repeated slashes too: escaped text pasted from logs often
+  // arrives as "C://Users//name" and must not leak the account name.
+  s = s.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'\s]+/gi, '<USER>');
+  s = s.replace(/[\\/]+Users[\\/]+[^\\/"'\s]+/g, '<USER>');
+  s = s.replace(/[\\/]+home[\\/]+[^\\/"'\s]+/g, '<HOME>');
   // Exact stored credentials (any shape), then a long high-entropy fallback.
   for (const sec of knownSecrets) {
     if (sec && s.indexOf(sec) >= 0) s = s.split(sec).join('<REDACTED>');
@@ -170,4 +172,64 @@ function issueUrl(reports) {
   return ISSUE_URL + '?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body.slice(0, 16000));
 }
 
-module.exports = { init, cleanExit, record, list, markReported, clear, issueUrl, sanitize, setSecretValues, ISSUE_URL };
+// ---- In-app feedback window ---------------------------------------------
+// The renderer sends only plain text. Everything is re-sanitized here (the
+// renderer is untrusted), capped in length, and wrapped in a fixed GitHub
+// URL. Nothing is posted by the app: the user reviews and submits in browser.
+const FEEDBACK_TYPES = {
+  bug: '问题 / Bug',
+  idea: '功能建议',
+  other: '其他',
+};
+const FB_LIMITS = { title: 120, detail: 4000, steps: 2000 };
+
+function feedbackIssue(payload, context) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const c = context && typeof context === 'object' ? context : {};
+  const kind = Object.prototype.hasOwnProperty.call(FEEDBACK_TYPES, p.type) ? p.type : 'other';
+  const plain = (v, max) => sanitize(v == null ? '' : String(v)).slice(0, max);
+  const title = plain(p.title, FB_LIMITS.title) || '未命名反馈';
+  const detail = plain(p.detail, FB_LIMITS.detail) || '（未填写详细描述）';
+  const steps = plain(p.steps, FB_LIMITS.steps);
+  const lines = [
+    '### 用户反馈（应用内窗口生成）',
+    '',
+    '提交前请检查下面的内容，删除任何你不希望公开的信息。',
+    '',
+    '**类型**: ' + FEEDBACK_TYPES[kind],
+    '',
+    '**详细描述**:',
+    '',
+    detail,
+  ];
+  if (steps) lines.push('', '**复现步骤**:', '', steps);
+  if (p.includeEnv !== false) {
+    lines.push('', '**运行环境**（仅版本/系统，不含路径、模型名、Token 或对话）:', '', '```text');
+    for (const key of ['version', 'electron', 'node', 'chrome', 'platform', 'arch']) {
+      lines.push(key + ': ' + (c[key] == null ? '-' : plain(c[key], 80)));
+    }
+    lines.push('```');
+  }
+  if (p.includeCrashes === true && Array.isArray(c.crashes) && c.crashes.length) {
+    lines.push('', '**本机崩溃记录摘要**（仅类型与时间，已脱敏）:', '', '```text');
+    for (const r of c.crashes.slice(0, 3)) {
+      lines.push(
+        '- ' + plain(r && r.time, 40) + ' | ' + plain(r && r.type, 40) + ' | v' + plain(r && r.version, 30)
+      );
+    }
+    lines.push('```');
+  }
+  lines.push('', '---', '', '作者回复与后续沟通请直接在本 Issue 下进行，谢谢。');
+  const body = lines.join('\n').slice(0, 16000);
+  return {
+    type: kind,
+    title: '[' + FEEDBACK_TYPES[kind] + '] ' + title,
+    body,
+    url: ISSUE_URL + '?title=' + encodeURIComponent('[' + FEEDBACK_TYPES[kind] + '] ' + title) + '&body=' + encodeURIComponent(body),
+  };
+}
+
+module.exports = {
+  init, cleanExit, record, list, markReported, clear, issueUrl, sanitize, setSecretValues, ISSUE_URL,
+  feedbackIssue, FEEDBACK_TYPES, FB_LIMITS,
+};
