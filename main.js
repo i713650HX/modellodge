@@ -6,9 +6,95 @@ const { parseGGUF } = require('./gguf');
 const logger = require('./logger');
 const apiServer = require('./api-server');
 const modelCheck = require('./model-check');
+const updates = require('./updates');
+const telemetry = require('./telemetry');
+const crashReport = require('./crash-report');
 
 let mainWindow;
 const APP_VERSION = app.getVersion();
+
+// Menu/tray callbacks may fire while the window is hidden or being destroyed.
+// Sending into a destroyed webContents throws and silently kills the action.
+function sendToMainWindow(channel, data) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(channel, data);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+// ---- Safe JSON persistence -------------------------------------------------
+// Every config file is written temp+rename so an interrupted write (power
+// loss, disk full, forced quit) cannot truncate the live file. A corrupt file
+// falls back to the daily startup backup instead of silently wiping settings.
+function atomicWrite(file, data) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, file);
+}
+function atomicWriteJson(file, obj, pretty) {
+  atomicWrite(file, JSON.stringify(obj, null, pretty ? 2 : 0));
+}
+function loadJsonSafe(file, fallback) {
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8')) || fallback;
+  } catch (_) {
+    try {
+      const bak = path.join(app.getPath('userData'), 'backup',
+        path.basename(file) + '.' + new Date().toISOString().slice(0, 10) + '.bak');
+      if (fs.existsSync(bak)) return JSON.parse(fs.readFileSync(bak, 'utf8')) || fallback;
+    } catch (_) {}
+  }
+  return fallback;
+}
+
+// Block SSRF / DNS rebinding through user-supplied OpenAI-compatible endpoints.
+// Loopback is deliberately allowed (local Ollama / LM Studio are valid
+// providers); LAN + cloud-metadata ranges are not. net-guard resolves ONCE and
+// returns the validated IPs, which every request pins via a `lookup` callback.
+const netGuard = require('./net-guard');
+function isBlockedIp(addr) { return netGuard.isBlockedIp(addr); }
+async function validateProviderUrl(base) {
+  let u;
+  try { u = new URL(String(base || '').trim()); } catch (_) {
+    return { ok: false, error: '服务商地址格式无效' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: '服务商地址仅支持 http / https' };
+  if (u.username || u.password) return { ok: false, error: '服务商地址不能包含用户名或密码' };
+  const host = String(u.hostname).replace(/^\[|\]$/g, '').toLowerCase();
+  const resolved = await netGuard.resolveSafeHost(host);
+  if (!resolved.ok) return resolved;
+  // `addresses` are the exact IPs we validated. Both request paths must pin to
+  // them via netGuard.pinnedLookup — never re-resolve the hostname afterwards.
+  return { ok: true, url: u.toString().replace(/\/+$/, ''), addresses: resolved.addresses };
+}
+
+// Batch streamed tokens into one IPC message per animation frame (~16ms).
+// One IPC per token meant dozens of cross-process messages and forced DOM
+// reflows per second — the main visible cause of a jittery chat bubble.
+function deltaForwarder(sender, channel, reqId) {
+  let buf = '';
+  let timer = null;
+  const flush = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!buf) return;
+    const text = buf;
+    buf = '';
+    if (!sender || sender.isDestroyed()) return;
+    try { sender.send(channel, { delta: text, reqId: reqId || '' }); } catch (_) {}
+  };
+  const push = (delta) => {
+    if (!delta) return;
+    buf += delta;
+    if (buf.length >= 48) flush(); // long burst: don't wait for the timer
+    else if (!timer) timer = setTimeout(flush, 16);
+  };
+  push.stop = flush;
+  return push;
+}
+
 // Public download URL for the optional CUDA component pack. Change this one
 // line if the zip is mirrored to another host (e.g. a China-friendly CDN).
 const CUDA_PACK_URL = 'https://github.com/i713650HX/modellodge/releases/download/v2.5.0/ModelLodge-CUDA12-Component.zip';
@@ -16,6 +102,24 @@ function emitFileProgress(data) {
   for (const w of BrowserWindow.getAllWindows()) {
     try { w.webContents.send('file-progress', data); } catch (_) {}
   }
+}
+
+// ---- Crash reports (local, sanitized, user-consented to send) ----
+const crashInit = crashReport.init(app.getPath('userData'), APP_VERSION);
+// ---- Optional anonymous failure telemetry (opt-in, local-only by default) ----
+telemetry.init(app.getPath('userData'));
+// Non-intrusive update check: runs once, low priority, never blocks startup.
+let updateNotified = false;
+function backgroundUpdateCheck() {
+  if (updateNotified) return;
+  updates.check(false).then((r) => {
+    if (!r || !r.hasUpdate) return;
+    updateNotified = true;
+    logger.info('update available: ' + r.latest);
+    for (const w of BrowserWindow.getAllWindows()) {
+      try { w.webContents.send('update-available', r); } catch (_) {}
+    }
+  }).catch(() => {});
 }
 
 // ---- Footprint optimizations (applied before app is ready) ----
@@ -41,19 +145,26 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 // ---- Crash / error logging (local only, never uploaded) ----
 logger.pruneOldLogs();
 logger.info('=== ModelLodge ' + APP_VERSION + ' starting ===');
-app.on('before-quit', () => {
+// Cleanup belongs in will-quit, NOT before-quit: a window `close` handler can
+// veto the quit (minimize-to-tray while downloads run). Killing the engine /
+// API in before-quit left the app alive in tray with an unloaded model and a
+// dead gateway, with no way for the user to tell what happened.
+app.on('will-quit', () => {
   // Stop the optional API server and kill the bundled llama-server so neither
   // lingers holding a port or GPU memory.
   try { apiServer.stopServer(); } catch (_) {}
   try { require('./engine').stopEngine(); } catch (_) {}
+  try { crashReport.cleanExit(); } catch (_) {}
   try { logger.flush(); } catch (_) {}
 });
 
 process.on('uncaughtException', (err) => {
   logger.crash('uncaughtException', err);
+  try { crashReport.record('uncaughtException', { error: err }); } catch (_) {}
 });
 process.on('unhandledRejection', (reason) => {
   logger.crash('unhandledRejection', reason);
+  try { crashReport.record('unhandledRejection', { error: reason instanceof Error ? reason : { message: String(reason) } }); } catch (_) {}
 });
 
 function createWindow() {
@@ -77,7 +188,9 @@ function createWindow() {
   // Minimize to tray while downloads are active; otherwise quit normally.
   mainWindow.on('close', (e) => {
     if (trayQuitting) return; // explicit quit from tray menu
-    if (activeDownloadCount > 0) {
+    // Only hide-to-tray when a tray actually exists. Otherwise preventing the
+    // close leaves a windowless, trayless zombie process (createTray failed).
+    if (activeDownloadCount > 0 && tray) {
       e.preventDefault();
       mainWindow.hide();
       if (tray) tray.setToolTip('ModelLodge - ' + activeDownloadCount + ' 个下载进行中（双击恢复）');
@@ -95,12 +208,12 @@ function buildMenu() {
     {
       label: '文件',
       submenu: [
-        { label: '添加模型文件夹', accelerator: 'Ctrl+O', click: () => mainWindow.webContents.send('menu-add-folder') },
-        { label: '下载模型', accelerator: 'Ctrl+D', click: () => mainWindow.webContents.send('menu-download') },
-        { label: '刷新列表', accelerator: 'F5', click: () => mainWindow.webContents.send('menu-refresh') },
-        { label: '导出清单 (CSV)', accelerator: 'Ctrl+S', click: () => mainWindow.webContents.send('menu-export') },
+        { label: '添加模型文件夹', accelerator: 'Ctrl+O', click: () => sendToMainWindow('menu-add-folder') },
+        { label: '下载模型', accelerator: 'Ctrl+D', click: () => sendToMainWindow('menu-download') },
+        { label: '刷新列表', accelerator: 'F5', click: () => sendToMainWindow('menu-refresh') },
+        { label: '导出清单 (CSV)', accelerator: 'Ctrl+S', click: () => sendToMainWindow('menu-export') },
         { type: 'separator' },
-        { label: '设置', accelerator: 'Ctrl+,', click: () => mainWindow.webContents.send('menu-settings') },
+        { label: '设置', accelerator: 'Ctrl+,', click: () => sendToMainWindow('menu-settings') },
         { type: 'separator' },
         { role: 'quit', label: '退出' },
       ],
@@ -133,9 +246,9 @@ function buildMenu() {
     {
       label: '帮助',
       submenu: [
-        { label: '使用指南', accelerator: 'F1', click: () => mainWindow.webContents.send('menu-guide') },
-        { label: '关于 ModelLodge', click: () => mainWindow.webContents.send('menu-about') },
-        { label: '开源致谢', click: () => mainWindow.webContents.send('menu-licenses') },
+        { label: '使用指南', accelerator: 'F1', click: () => sendToMainWindow('menu-guide') },
+        { label: '关于 ModelLodge', click: () => sendToMainWindow('menu-about') },
+        { label: '开源致谢', click: () => sendToMainWindow('menu-licenses') },
       ],
     },
   ];
@@ -157,7 +270,7 @@ function createTray() {
     tray.setToolTip('ModelLodge - 本地模型管理器');
     const ctx = Menu.buildFromTemplate([
       { label: '打开 ModelLodge', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
-      { label: '下载任务', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); mainWindow.webContents.send('menu-download'); } } },
+      { label: '下载任务', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); sendToMainWindow('menu-download'); } } },
       { type: 'separator' },
       { label: '退出', click: () => { trayQuitting = true; app.quit(); } },
     ]);
@@ -169,7 +282,7 @@ function createTray() {
 }
 
 const SCREENSHOT_MODE = process.env.MODELLODGE_SCREENSHOT === '1';
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!SCREENSHOT_MODE) {
     createWindow();
     buildMenu();
@@ -177,15 +290,29 @@ app.whenReady().then(() => {
   }
   // Restore the OpenAI-compatible API server if the user left it enabled.
   try {
-    apiServer.restore({
+    const restored = await apiServer.restore({
       enabled: !!(appSettings.apiServer && appSettings.apiServer.enabled),
       lan: !!(appSettings.apiServer && appSettings.apiServer.lan),
       port: (appSettings.apiServer && appSettings.apiServer.port) || 1234,
-      token: appSettings.apiServer && appSettings.apiServer.token,
+      token: readSecret('apiToken'),
     });
-    // Persist a freshly generated token on first enable.
-    apiServer.status();
+    // Persist a freshly generated token on first enable (status is authoritative
+    // now that restore() waited for listening/error).
+    if (restored.enabled && restored.token && !readSecret('apiToken')) writeSecret('apiToken', restored.token);
   } catch (e) { logger.error('api-server restore failed', e); }
+
+  // Tell the renderer if the previous session ended abnormally, so it can
+  // offer (not force) to send a crash report.
+  if (crashInit && crashInit.abnormalExit) {
+    setTimeout(() => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        try { w.webContents.send('crash-found'); } catch (_) {}
+      }
+    }, 2500);
+  }
+
+  // Defer the update check until after first paint so startup stays instant.
+  setTimeout(backgroundUpdateCheck, 4000);
 
   app.on('activate', () => {
     if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
@@ -197,7 +324,9 @@ app.on('window-all-closed', () => {
   // Keep running in tray when downloads are active or tray exists (Windows).
   if (process.platform === 'darwin') return;
   if (tray && activeDownloadCount > 0) return; // stay alive for downloads
-  if (trayQuitting) app.quit();
+  // If the tray icon failed to create, closing the window must quit outright —
+  // otherwise the process lingers with no window and no tray (invisible zombie).
+  if (!tray || activeDownloadCount === 0 || trayQuitting) app.quit();
 });
 
 // Confirm before closing while downloads are active (partial files are kept for resume)
@@ -341,7 +470,7 @@ const META_CACHE_FILE = path.join(app.getPath('userData'), 'meta-cache.json');
 function loadMetaCache() {
   try {
     if (fs.existsSync(META_CACHE_FILE)) {
-      metaCache = JSON.parse(fs.readFileSync(META_CACHE_FILE, 'utf8')) || {};
+      metaCache = loadJsonSafe(META_CACHE_FILE, {});
     }
   } catch (err) {
     metaCache = {};
@@ -353,7 +482,7 @@ function saveMetaCacheSoon() {
   if (metaCacheTimer) clearTimeout(metaCacheTimer);
   metaCacheTimer = setTimeout(() => {
     try {
-      fs.writeFileSync(META_CACHE_FILE, JSON.stringify(metaCache), 'utf8');
+      atomicWriteJson(META_CACHE_FILE, metaCache);
     } catch (err) {
       // ignore
     }
@@ -418,7 +547,10 @@ ipcMain.handle('show-in-folder', async (event, filePath) => {
 });
 
 ipcMain.handle('open-path', async (event, target) => {
-  shell.openPath(target);
+  // Never let a renderer-supplied path launch an executable via the shell.
+  const ext = path.extname(String(target || '')).toLowerCase();
+  if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta'].includes(ext)) return false;
+  shell.openPath(String(target || ''));
   return true;
 });
 
@@ -427,11 +559,44 @@ const notesPath = path.join(app.getPath('userData'), 'notes.json');
 let notes = {};
 try {
   if (fs.existsSync(notesPath)) {
-    notes = JSON.parse(fs.readFileSync(notesPath, 'utf8')) || {};
+    notes = loadJsonSafe(notesPath, {});
   }
 } catch (err) {
   notes = {};
 }
+
+// ---- Work notes: Markdown notepad that interops with chat ----
+const workNotesPath = path.join(app.getPath('userData'), 'work-notes.json');
+let workNotes = [];
+try {
+  if (fs.existsSync(workNotesPath)) {
+    const v = loadJsonSafe(workNotesPath, []);
+    if (Array.isArray(v)) workNotes = v;
+  }
+} catch (_) { workNotes = []; }
+
+ipcMain.handle('worknote-list', async () => workNotes);
+
+ipcMain.handle('worknote-save', async (event, note) => {
+  if (!note || typeof note !== 'object' || !note.id) return { ok: false, error: 'invalid note' };
+  const clean = {
+    id: String(note.id),
+    title: String(note.title || '未命名笔记').slice(0, 120),
+    content: String(note.content || ''),
+    updatedAt: Date.now(),
+  };
+  const i = workNotes.findIndex((n) => n.id === clean.id);
+  if (i >= 0) workNotes[i] = { ...workNotes[i], ...clean };
+  else workNotes.unshift(clean);
+  try { atomicWriteJson(workNotesPath, workNotes, true); return { ok: true, note: clean }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+
+ipcMain.handle('worknote-delete', async (event, id) => {
+  workNotes = workNotes.filter((n) => n.id !== id);
+  try { atomicWriteJson(workNotesPath, workNotes, true); return { ok: true }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
 
 ipcMain.handle('load-notes', async () => notes);
 
@@ -444,16 +609,23 @@ ipcMain.handle('save-note', async (event, filePath, payload) => {
   } else if (payload && typeof payload === 'object') {
     const tags = Array.isArray(payload.tags) ? payload.tags.filter((t) => typeof t === 'string' && t.trim()) : [];
     const note = typeof payload.note === 'string' ? payload.note : '';
-    entry = { tags: tags.map((t) => t.trim()), note: note.trim() };
+    // favorite is a first-class field: a starred model with no tags/note must
+    // still be persisted. Distinguish an explicit false (un-star) from "not
+    // supplied" (legacy callers) — `||` used to swallow explicit false and
+    // made un-starring impossible (the star revived on restart).
+    const favorite = typeof payload.favorite === 'boolean'
+      ? payload.favorite
+      : !!(notes[filePath] && notes[filePath].favorite);
+    entry = favorite ? { tags: tags.map((t) => t.trim()), note: note.trim(), favorite: true } : { tags: tags.map((t) => t.trim()), note: note.trim() };
   }
-  const hasContent = entry.tags.length > 0 || entry.note.length > 0;
+  const hasContent = entry.tags.length > 0 || entry.note.length > 0 || !!entry.favorite;
   if (hasContent) {
     notes[filePath] = entry;
   } else {
     delete notes[filePath];
   }
   try {
-    fs.writeFileSync(notesPath, JSON.stringify(notes, null, 2), 'utf8');
+    atomicWriteJson(notesPath, notes, true);
     return true;
   } catch (err) {
     return false;
@@ -549,7 +721,7 @@ function discoverModelFolders() {
 ipcMain.handle('load-folders', async () => {
   try {
     if (fs.existsSync(storePath)) {
-      const data = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+      const data = loadJsonSafe(storePath, null);
       if (Array.isArray(data) && data.length) return data;
     }
   } catch (err) {
@@ -559,7 +731,7 @@ ipcMain.handle('load-folders', async () => {
   try {
     const discovered = discoverModelFolders();
     if (discovered.length) {
-      fs.writeFileSync(storePath, JSON.stringify(discovered, null, 2), 'utf8');
+      atomicWriteJson(storePath, discovered, true);
       return discovered;
     }
   } catch (err) {
@@ -576,7 +748,7 @@ ipcMain.handle('load-folders', async () => {
 
 ipcMain.handle('save-folders', async (event, folders) => {
   try {
-    fs.writeFileSync(storePath, JSON.stringify(folders, null, 2), 'utf8');
+    atomicWriteJson(storePath, folders, true);
     return true;
   } catch (err) {
     return false;
@@ -591,7 +763,7 @@ const importedModelsPath = path.join(app.getPath('userData'), 'imported-models.j
 ipcMain.handle('load-imported-models', async () => {
   try {
     if (fs.existsSync(importedModelsPath)) {
-      const data = JSON.parse(fs.readFileSync(importedModelsPath, 'utf8'));
+      const data = loadJsonSafe(importedModelsPath, null);
       if (Array.isArray(data)) {
         // Drop entries whose file no longer exists, so the dropdown stays honest.
         return data.filter((m) => m && m.path && fs.existsSync(m.path));
@@ -604,7 +776,7 @@ ipcMain.handle('load-imported-models', async () => {
 ipcMain.handle('save-imported-models', async (event, models) => {
   try {
     if (!Array.isArray(models)) return false;
-    fs.writeFileSync(importedModelsPath, JSON.stringify(models, null, 2), 'utf8');
+    atomicWriteJson(importedModelsPath, models, true);
     return true;
   } catch (err) {
     return false;
@@ -680,10 +852,52 @@ ipcMain.handle('read-context-files', async (event, filePaths) => {
   return { ok: true, files };
 });
 
+// ---- Local knowledge base (TF-IDF retrieval, no embeddings leave the app) ----
+const knowledge = require('./knowledge');
+const KB_USERDATA = app.getPath('userData');
+ipcMain.handle('kb-stats', async () => {
+  try { return knowledge.getStats(KB_USERDATA); } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('kb-add-files', async () => {
+  try {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '添加文档到知识库（可多选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '文档 / 表格 / 代码', extensions: CONTEXT_TEXT_EXTS },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (canceled || !filePaths || !filePaths.length) return { ok: false, canceled: true };
+    const added = [];
+    const errors = [];
+    for (const p of filePaths) {
+      const parsed = await parseDocument(p);
+      if (!parsed.ok) { errors.push(path.basename(p) + '：' + parsed.error); continue; }
+      const r = knowledge.addDocument(KB_USERDATA, { name: parsed.name, text: parsed.text, source: p });
+      if (r.ok) added.push({ name: parsed.name, chunks: r.chunks });
+      else errors.push(path.basename(p) + '：' + r.error);
+    }
+    return { ok: true, added, errors, stats: knowledge.getStats(KB_USERDATA).stats };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('kb-remove', async (event, docId) => {
+  try { return knowledge.removeDocument(KB_USERDATA, docId); } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('kb-clear', async () => {
+  try { return knowledge.clear(KB_USERDATA); } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('kb-retrieve', async (event, question, topK) => {
+  try { return knowledge.retrieve(KB_USERDATA, question, topK); } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('kb-inspect', async (event, docId) => {
+  try { return knowledge.inspectDocument(KB_USERDATA, docId); } catch (e) { return { ok: false, error: e.message }; }
+});
+
 ipcMain.handle('load-chat-sessions', async () => {
   try {
     if (fs.existsSync(chatSessionsPath)) {
-      const data = JSON.parse(fs.readFileSync(chatSessionsPath, 'utf8'));
+      const data = loadJsonSafe(chatSessionsPath, null);
       if (data && Array.isArray(data.sessions)) {
         return { ok: true, sessions: data.sessions, activeId: data.activeId || null };
       }
@@ -699,27 +913,85 @@ ipcMain.handle('save-chat-sessions', async (event, payload) => {
       activeId: payload.activeId || null,
       sessions: payload.sessions.slice(0, 100),
     };
-    fs.writeFileSync(chatSessionsPath, JSON.stringify(data), 'utf8');
+    atomicWriteJson(chatSessionsPath, data);
     return true;
   } catch (err) {
     return false;
   }
 });
 
-ipcMain.handle('export-chat-md', async (event, content, suggestedName) => {
+// Synchronous flush on renderer unload. Debounced session/note writes (600ms /
+// 700ms) used to be lost when the window closed inside that window: the timer
+// died with the page. beforeunload has no time for async IPC, so the renderer
+// hands us its pending state here and we write it synchronously.
+ipcMain.on('flush-state', (event, payload) => {
   try {
+    if (payload && payload.sessions && Array.isArray(payload.sessions.sessions)) {
+      atomicWriteJson(chatSessionsPath, {
+        activeId: payload.sessions.activeId || null,
+        sessions: payload.sessions.sessions.slice(0, 100),
+      });
+    }
+    if (payload && payload.workNote && payload.workNote.id) {
+      const n = payload.workNote;
+      const clean = {
+        id: String(n.id),
+        title: String(n.title || '未命名笔记').slice(0, 120),
+        content: String(n.content || ''),
+        updatedAt: Date.now(),
+      };
+      const i = workNotes.findIndex((x) => x.id === clean.id);
+      if (i >= 0) workNotes[i] = { ...workNotes[i], ...clean };
+      else workNotes.unshift(clean);
+      atomicWriteJson(workNotesPath, workNotes, true);
+    }
+    event.returnValue = true;
+  } catch (err) {
+    logger.warn('flush-state failed: ' + err.message);
+    event.returnValue = false;
+  }
+});
+
+// ---- Office export: Word / Excel / PDF / Markdown -------------------------
+const officeExport = require('./export-office');
+
+const EXPORT_FORMATS = {
+  md: { title: '导出对话记录', name: 'Markdown', ext: 'md' },
+  docx: { title: '导出为 Word 文档', name: 'Word 文档', ext: 'docx' },
+  xlsx: { title: '导出为 Excel 表格', name: 'Excel 表格', ext: 'xlsx' },
+  pdf: { title: '导出为 PDF', name: 'PDF 文档', ext: 'pdf' },
+};
+
+ipcMain.handle('export-chat-md', async (event, content, suggestedName, format) => {
+  const fmt = EXPORT_FORMATS[format] || EXPORT_FORMATS.md;
+  try {
+    // Build the target path by swapping the extension on the suggested name.
+    const base = String(suggestedName || 'ModelLodge-对话').replace(/\.[a-z0-9]+$/i, '');
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-      title: '导出对话记录',
-      defaultPath: suggestedName || 'ModelLodge-对话.md',
+      title: fmt.title,
+      defaultPath: base + '.' + fmt.ext,
       filters: [
+        { name: fmt.name, extensions: [fmt.ext] },
         { name: 'Markdown', extensions: ['md'] },
-        { name: '纯文本', extensions: ['txt'] },
       ],
     });
     if (canceled || !filePath) return { ok: false, canceled: true };
-    fs.writeFileSync(filePath, content || '', 'utf8');
+    const title = base;
+    if (format === 'docx') {
+      const r = officeExport.exportDocx(filePath, title, content);
+      logger.info('[export] docx blocks=' + r.blocks);
+    } else if (format === 'xlsx') {
+      const r = officeExport.exportXlsx(filePath, title, content);
+      logger.info('[export] xlsx tables=' + r.tables);
+    } else if (format === 'pdf') {
+      await officeExport.exportPdf(filePath, title, content);
+      logger.info('[export] pdf done');
+    } else {
+      fs.writeFileSync(filePath, content || '', 'utf8');
+    }
     return { ok: true, path: filePath };
   } catch (err) {
+    logger.error('[export] failed: ' + err.message);
     return { ok: false, error: err.message };
   }
 });
@@ -922,6 +1194,16 @@ ipcMain.handle('pick-download-dir', async () => {
 // ---- Direct URL download (universal: any model, any source) ----
 ipcMain.handle('download-url', async (event, task) => {
   // task: { id, url, fileName, destDir }
+  if (!task || !task.url) return { ok: false, error: '缺少下载地址' };
+  let target;
+  try { target = new URL(String(task.url)); } catch (_) { return { ok: false, error: '下载地址格式无效' }; }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return { ok: false, error: '下载仅支持 http / https' };
+  // Resolve the host ONCE and pin the download to those validated IPs. The old
+  // literal-only check let a rebinding domain resolve to LAN/metadata later,
+  // and a 302 could redirect straight to 169.254.169.254.
+  const resolved = await netGuard.resolveSafeHost(target.hostname);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  task.lookup = netGuard.pinnedLookup(resolved.addresses);
   if (!task.conflict) task.conflict = appSettings.conflict || 'skip';
   try {
     const result = await downloadFile(task, (progress) => {
@@ -1012,8 +1294,11 @@ ipcMain.handle('file-sha256', async (event, filePath) => {
 const settingsPath = path.join(app.getPath('userData'), 'settings.json');
 let appSettings = {};
 try {
-  if (fs.existsSync(settingsPath)) appSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) || {};
+  appSettings = loadJsonSafe(settingsPath, {});
 } catch (e) { appSettings = {}; }
+// Older builds wrote the API token in plaintext here; capture it before the
+// settings object is rebuilt below, then migrate it into DPAPI-protected storage.
+const legacyApiToken = (appSettings.apiServer && appSettings.apiServer.token) || '';
 if (appSettings.scanDepth && appSettings.scanDepth >= 1 && appSettings.scanDepth <= 20) {
   scanDepth = appSettings.scanDepth;
 }
@@ -1039,6 +1324,17 @@ ipcMain.handle('load-settings', async () => ({
     lan: !!(appSettings.apiServer && appSettings.apiServer.lan),
     port: (appSettings.apiServer && appSettings.apiServer.port) || 1234,
   },
+  engineTuning: Object.assign(
+    { kvCacheType: 'auto', draftModel: '', parallel: 1, flashAttn: false, threads: 0, mmproj: '' },
+    appSettings.engineTuning || {}
+  ),
+  providers: Array.isArray(appSettings.providers) ? appSettings.providers : [],
+  activeProvider: appSettings.activeProvider || '',
+  onboardingDone: !!appSettings.onboardingDone,
+  // CRITICAL: these must survive restarts. Missing/undefined => GPU ON,
+  // thinking OFF, so a fresh or lost config always uses the fast path.
+  gpuEnabled: appSettings.gpuEnabled !== false,
+  thinkingEnabled: appSettings.thinkingEnabled === true,
 }));
 
 ipcMain.handle('save-settings', async (event, settings) => {
@@ -1075,7 +1371,35 @@ ipcMain.handle('save-settings', async (event, settings) => {
     }
     if (['zh', 'en', 'ja'].includes(settings.lang)) appSettings.lang = settings.lang;
     if (settings.cols && typeof settings.cols === 'object') appSettings.cols = settings.cols;
-    fs.writeFileSync(settingsPath, JSON.stringify(appSettings, null, 2), 'utf8');
+    // Advanced engine tuning — validated, never passed through blindly.
+    if (settings.engineTuning && typeof settings.engineTuning === 'object') {
+      const t = settings.engineTuning;
+      const cur = appSettings.engineTuning || {};
+      if (['auto', 'f16', 'q8_0', 'q4_0', 'f32'].includes(t.kvCacheType)) cur.kvCacheType = t.kvCacheType;
+      if (typeof t.draftModel === 'string') cur.draftModel = t.draftModel;
+      if (typeof t.mmproj === 'string') cur.mmproj = t.mmproj;
+      if (t.parallel >= 1 && t.parallel <= 16) cur.parallel = Math.floor(t.parallel);
+      if (typeof t.flashAttn === 'boolean') cur.flashAttn = t.flashAttn;
+      if (t.threads >= 0 && t.threads <= 64) cur.threads = Math.floor(t.threads);
+      appSettings.engineTuning = cur;
+    }
+    // Cloud provider endpoints (keys are NEVER stored here — see secrets.json).
+    if (Array.isArray(settings.providers)) {
+      appSettings.providers = settings.providers
+        .filter((p) => p && typeof p === 'object' && typeof p.baseUrl === 'string' && p.baseUrl.trim())
+        .map((p) => ({
+          id: String(p.id || Date.now()),
+          name: String(p.name || '自定义').slice(0, 60),
+          baseUrl: p.baseUrl.trim(),
+          model: String(p.model || '').slice(0, 120),
+          keyRef: String(p.keyRef || '').slice(0, 80),
+        }));
+    }
+    if (typeof settings.activeProvider === 'string') appSettings.activeProvider = settings.activeProvider;
+    if (typeof settings.onboardingDone === 'boolean') appSettings.onboardingDone = settings.onboardingDone;
+    if (typeof settings.gpuEnabled === 'boolean') appSettings.gpuEnabled = settings.gpuEnabled;
+    if (typeof settings.thinkingEnabled === 'boolean') appSettings.thinkingEnabled = settings.thinkingEnabled;
+    atomicWriteJson(settingsPath, appSettings, true);
     return true;
   } catch (e) {
     logger.error('save-settings failed', e);
@@ -1107,11 +1431,14 @@ ipcMain.handle('get-licenses', async () => {
 });
 
 ipcMain.handle('open-license-file', async (event, name) => {
-  // open bundled license files in default app (Notepad / browser)
+  // open bundled license files in default app (Notepad / browser).
+  // Renderer input is a file NAME, never a path — no .. traversal.
+  const safe = path.basename(String(name || ''));
+  if (!/^[\w.\-]+$/.test(safe) || safe.includes('..')) return false;
   const candidates = [
-    path.join(process.resourcesPath || '', name),
-    path.join(path.dirname(process.execPath), name),
-    path.join(__dirname, name),
+    path.join(process.resourcesPath || '', safe),
+    path.join(path.dirname(process.execPath), safe),
+    path.join(__dirname, safe),
   ];
   for (const p of candidates) {
     try {
@@ -1152,23 +1479,33 @@ const { safeStorage } = require('electron');
 const secretsPath = path.join(app.getPath('userData'), 'secrets.json');
 let secrets = {};
 try {
-  if (fs.existsSync(secretsPath)) secrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) || {};
+  secrets = loadJsonSafe(secretsPath, {});
 } catch (e) { secrets = {}; }
+
+function readSecret(key) {
+  const v = secrets[key];
+  if (!v) return '';
+  if (safeStorage.isEncryptionAvailable()) {
+    try { return safeStorage.decryptString(Buffer.from(v, 'base64')); }
+    catch (_) { return ''; }
+  }
+  return v; // fallback: plain (rare on Windows); still local-only
+}
+function writeSecret(key, value) {
+  if (value && value.trim()) {
+    secrets[key] = safeStorage.isEncryptionAvailable()
+      ? safeStorage.encryptString(value.trim()).toString('base64')
+      : value.trim();
+  } else {
+    delete secrets[key];
+  }
+  atomicWriteJson(secretsPath, secrets, true);
+  syncCrashRedaction();
+}
 
 ipcMain.handle('set-secret', async (event, key, value) => {
   try {
-    if (value && value.trim()) {
-      if (safeStorage.isEncryptionAvailable()) {
-        const buf = safeStorage.encryptString(value.trim());
-        secrets[key] = buf.toString('base64');
-      } else {
-        // fallback: plain (rare on Windows); still local-only
-        secrets[key] = value.trim();
-      }
-    } else {
-      delete secrets[key];
-    }
-    fs.writeFileSync(secretsPath, JSON.stringify(secrets, null, 2), 'utf8');
+    writeSecret(key, value);
     syncHfToken();
     return true;
   } catch (err) {
@@ -1179,30 +1516,75 @@ ipcMain.handle('set-secret', async (event, key, value) => {
 
 ipcMain.handle('get-secret', async (event, key) => {
   try {
-    const v = secrets[key];
-    if (!v) return '';
-    if (safeStorage.isEncryptionAvailable()) {
-      return safeStorage.decryptString(Buffer.from(v, 'base64'));
+    // Whitelist only what the UI actually needs. Never hand the API gateway
+    // token (or any arbitrary stored secret) to the renderer — a single XSS
+    // or injected script must not be able to dump every credential.
+    if (key === 'hfToken') return readSecret(key);
+    if (typeof key === 'string' && key.startsWith('provider:')) {
+      const id = key.slice('provider:'.length);
+      if ((appSettings.providers || []).some((p) => String(p.id) === id)) return readSecret(key);
     }
-    return v;
-  } catch (err) {
     return '';
-  }
+  } catch (err) { return ''; }
 });
 
-ipcMain.handle('has-secret', async (event, key) => !!secrets[key]);
+ipcMain.handle('has-secret', async (event, key) => {
+  // Same whitelist as get-secret so a renderer cannot probe for the existence
+  // of credentials it is not allowed to read (e.g. the API gateway token).
+  if (key === 'hfToken') return !!secrets[key];
+  if (typeof key === 'string' && key.startsWith('provider:')) {
+    const id = key.slice('provider:'.length);
+    if ((appSettings.providers || []).some((p) => String(p.id) === id)) return !!secrets[key];
+  }
+  return false;
+});
+
+// One-time migration: older builds kept the API token in plaintext settings.json.
+try {
+  if (legacyApiToken && !readSecret('apiToken')) {
+    writeSecret('apiToken', legacyApiToken);
+    atomicWriteJson(settingsPath, appSettings, true);
+    logger.info('[migration] API token moved into encrypted secrets.json');
+  }
+} catch (e) { logger.error('api token migration failed', e); }
 
 // Sync HF token into the downloader on startup and whenever it changes.
+function syncCrashRedaction() {
+  try { crashReport.setSecretValues(Object.keys(secrets).map(readSecret)); } catch (_) {}
+}
+
 function syncHfToken() {
-  try {
-    const v = secrets['hfToken'];
-    if (!v) { setHfToken(''); return; }
-    const token = safeStorage.isEncryptionAvailable()
-      ? safeStorage.decryptString(Buffer.from(v, 'base64')) : v;
-    setHfToken(token);
-  } catch (e) { setHfToken(''); }
+  try { setHfToken(readSecret('hfToken')); } catch (e) { setHfToken(''); }
 }
 syncHfToken();
+syncCrashRedaction();
+
+// ---- Startup config backup: one snapshot per day, keep the last 30 ----
+// Recovery scanning is a fallback; a real backup prevents the loss in the
+// first place (e.g. an uninstaller deleting userData).
+function backupConfigFiles() {
+  try {
+    const dir = path.join(app.getPath('userData'), 'backup');
+    fs.mkdirSync(dir, { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    for (const p of [settingsPath, secretsPath]) {
+      try {
+        if (fs.existsSync(p)) fs.copyFileSync(p, path.join(dir, path.basename(p) + '.' + day + '.bak'));
+      } catch (_) {}
+    }
+    for (const name of [path.basename(settingsPath), path.basename(secretsPath)]) {
+      try {
+        const files = fs.readdirSync(dir)
+          .filter((f) => f.startsWith(name + '.') && f.endsWith('.bak'))
+          .sort();
+        while (files.length > 30) {
+          try { fs.unlinkSync(path.join(dir, files.shift())); } catch (_) { break; }
+        }
+      } catch (_) {}
+    }
+  } catch (e) { logger.error('config backup failed', e); }
+}
+backupConfigFiles();
 // Apply saved proxy on startup
 try { setProxy(appSettings.proxy || ''); } catch (e) { /* ignore */ }
 
@@ -1217,15 +1599,14 @@ ipcMain.handle('save-downloads', async (event, tasks) => {
         loaded: t.loaded || 0, total: t.total || 0, task: t.task, error: t.error || '',
         savedAt: Date.now(),
       }));
-    fs.writeFileSync(downloadsPath, JSON.stringify(keep, null, 2), 'utf8');
+    atomicWriteJson(downloadsPath, keep, true);
     return true;
   } catch (e) { logger.error('save-downloads failed', e); return false; }
 });
 
 ipcMain.handle('load-downloads', async () => {
   try {
-    if (!fs.existsSync(downloadsPath)) return [];
-    const arr = JSON.parse(fs.readFileSync(downloadsPath, 'utf8')) || [];
+    const arr = loadJsonSafe(downloadsPath, []);
     // Drop tasks older than 30 days (stale records)
     const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
     return arr.filter(t => !t.savedAt || t.savedAt > cutoff);
@@ -1278,7 +1659,7 @@ ipcMain.handle('import-dropped-paths', async (event, paths, currentFolders) => {
         if (!folders.includes(dir)) { folders.push(dir); addedDirs.push(dir); }
       } catch (e) { /* skip invalid paths */ }
     }
-    if (addedDirs.length) fs.writeFileSync(storePath, JSON.stringify(folders, null, 2), 'utf8');
+    if (addedDirs.length) atomicWriteJson(storePath, folders, true);
     return { ok: true, added: addedDirs.length, folders };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -1320,25 +1701,34 @@ ipcMain.handle('move-model-files', async (event, filePaths, targetDir) => {
         try {
           fs.renameSync(src, dest); // same volume: instant
         } catch (e) {
-          // Cross-volume: streamed copy with progress, then remove the source.
+          // Cross-volume: stream into a .part first. Writing directly to dest
+          // left a truncated file on failure, and the next retry was blocked
+          // forever by the "target exists" check above.
           const total = fs.statSync(src).size;
-          const read = fs.createReadStream(src);
-          const write = fs.createWriteStream(dest);
-          const started = Date.now();
-          let done = 0;
-          let lastSent = 0;
-          for await (const chunk of read) {
-            if (!write.write(chunk)) await new Promise((r) => write.once('drain', r));
-            done += chunk.length;
-            if (Date.now() - lastSent > 120 && mainWindow) {
-              lastSent = Date.now();
-              const pct = total ? done / total : 0;
-              const eta = pct > 0 ? Math.round((Date.now() - started) * (1 - pct) / pct / 1000) : -1;
-              emitFileProgress({ kind: 'move', name: name + ' (' + (idx + 1) + '/' + filePaths.length + ')', pct, done, total, eta });
+          const tmp = dest + '.mlmove-part';
+          try {
+            const read = fs.createReadStream(src);
+            const write = fs.createWriteStream(tmp);
+            const started = Date.now();
+            let done = 0;
+            let lastSent = 0;
+            for await (const chunk of read) {
+              if (!write.write(chunk)) await new Promise((r, rej) => { write.once('drain', r); write.once('error', rej); });
+              done += chunk.length;
+              if (Date.now() - lastSent > 120 && mainWindow) {
+                lastSent = Date.now();
+                const pct = total ? done / total : 0;
+                const eta = pct > 0 ? Math.round((Date.now() - started) * (1 - pct) / pct / 1000) : -1;
+                emitFileProgress({ kind: 'move', name: name + ' (' + (idx + 1) + '/' + filePaths.length + ')', pct, done, total, eta });
+              }
             }
+            await new Promise((resolve, reject) => { write.end(resolve); write.once('error', reject); });
+            fs.renameSync(tmp, dest); // atomic: dest appears only when complete
+            fs.unlinkSync(src);
+          } catch (copyErr) {
+            try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+            throw copyErr;
           }
-          await new Promise((resolve, reject) => { write.end(resolve); write.once('error', reject); });
-          fs.unlinkSync(src);
         }
         emitFileProgress({ kind: 'move', name, pct: 1, done: 1, total: 1, eta: 0 });
         moved.push(dest);
@@ -1389,7 +1779,9 @@ ipcMain.handle('detect-runtimes', async () => {
     running: ollamaRunning, hint: 'https://ollama.com/download',
   });
   // llama.cpp — the bundled engine counts as found.
-  const eng = engine.detectEngines();
+  // detectEngines() is async; without await its Promise had no `.bundled`,
+  // so the built-in engine was always shown as "未安装" here.
+  const eng = await engine.detectEngines();
   const llamaServer = eng.bundled
     ? path.join(eng.bundled, 'llama-server.exe')
     : findExecutable('llama-server', [
@@ -1482,6 +1874,32 @@ ipcMain.handle('engine-detect', async () => {
 });
 
 // Suggest conservative runtime parameters from VRAM + model size.
+// Which advanced flags the actual llama-server binary understands. The UI
+// uses this to disable unsupported options instead of letting startup fail.
+ipcMain.handle('engine-capabilities', async () => {
+  try {
+    const pick = await engine.pickEngine('auto', true);
+    const exe = pick && pick.exe;
+    const caps = exe ? Array.from(engine.engineCapabilities(exe)) : [];
+    return { ok: true, exe: exe || '', flags: caps };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
+// Pick a GGUF for either the speculative-decoding draft model or a vision
+// projector (mmproj). Both are auxiliary GGUF files.
+ipcMain.handle('pick-draft-model', async (event, kind) => {
+  try {
+    const isVision = kind === 'mmproj';
+    const r = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      title: isVision ? '选择视觉投影文件（mmproj GGUF）' : '选择草稿模型（投机解码用小 GGUF）',
+      filters: [{ name: 'GGUF 模型', extensions: ['gguf'] }],
+    });
+    if (r.canceled || !r.filePaths || !r.filePaths.length) return null;
+    return r.filePaths[0];
+  } catch (_) { return null; }
+});
+
 ipcMain.handle('engine-suggest', async (event, modelBytes, vramMB, freeMB) => {
   const vramBytes = (Number(vramMB) || 0) * 1024 * 1024;
   const freeBytes = (Number(freeMB) || 0) * 1024 * 1024;
@@ -1518,6 +1936,46 @@ ipcMain.handle('vram-usage', async () => {
   } catch (e) {
     return { ok: false, gpus: [], error: e.message };
   }
+});
+
+// ---- Update check (informational only; never auto-downloads or forces) ----
+ipcMain.handle('update-check', async (event, force) => {
+  try {
+    const r = await updates.check(!!force);
+    return { ok: true, ...r };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('update-open-page', async () => {
+  try { await shell.openExternal(updates.RELEASES_PAGE); return { ok: true }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+
+// ---- Crash reports (local, sanitized, user consented before send) ----
+ipcMain.handle('crash-list', async () => ({ ok: true, reports: crashReport.list() }));
+ipcMain.handle('crash-clear', async () => crashReport.clear());
+ipcMain.handle('crash-open-issue', async (event, ids) => {
+  try {
+    const reports = crashReport.list().filter((r) => !ids || ids.includes(r.id));
+    const url = crashReport.issueUrl(reports.length ? reports : crashReport.list());
+    await shell.openExternal(url);
+    crashReport.markReported((reports.length ? reports : crashReport.list()).map((r) => r.id));
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
+// ---- Optional anonymous telemetry (opt-in) ----
+ipcMain.handle('telemetry-status', async () => telemetry.status());
+ipcMain.handle('telemetry-configure', async (event, cfg) => {
+  try { return { ok: true, ...telemetry.configure(cfg) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('telemetry-clear', async () => telemetry.clear());
+ipcMain.handle('telemetry-export', async () => {
+  try {
+    const dest = path.join(app.getPath('desktop'), 'ModelLodge-telemetry-' + Date.now() + '.json');
+    fs.writeFileSync(dest, JSON.stringify(telemetry.exportBundle(), null, 2), 'utf8');
+    return { ok: true, path: dest };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // Bundle local logs + non-secret settings into a zip on the Desktop.
@@ -1726,12 +2184,14 @@ ipcMain.handle('api-server-configure', async (event, next) => {
       enabled: !!next.enabled,
       token: next.regenerateToken ? apiServer.regenerateToken() : undefined,
     };
-    const r = apiServer.configure(cfgIn);
+    const r = await apiServer.configure(cfgIn);
     const st = apiServer.status();
+    // Token is a credential: keep it in DPAPI-protected secrets.json only.
     appSettings.apiServer = {
-      enabled: st.enabled, lan: st.lan, port: st.port, token: st.token,
+      enabled: st.enabled, lan: st.lan, port: st.port,
     };
-    fs.writeFileSync(settingsPath, JSON.stringify(appSettings, null, 2), 'utf8');
+    writeSecret('apiToken', st.token);
+    atomicWriteJson(settingsPath, appSettings, true);
     return { ok: r.ok, error: r.error || st.error || '', status: st };
   } catch (e) {
     logger.error('api-server-configure failed', e);
@@ -1744,25 +2204,108 @@ ipcMain.handle('api-server-token-regenerate', async () => {
     const token = apiServer.regenerateToken();
     const st = apiServer.status();
     appSettings.apiServer = {
-      enabled: st.enabled, lan: st.lan, port: st.port, token,
+      enabled: st.enabled, lan: st.lan, port: st.port,
     };
-    fs.writeFileSync(settingsPath, JSON.stringify(appSettings, null, 2), 'utf8');
+    writeSecret('apiToken', token);
+    atomicWriteJson(settingsPath, appSettings, true);
     return { ok: true, token };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
+// ---- Curated model catalog (recommendations by use case / VRAM) ----
+const curated = require('./curated');
+ipcMain.handle('curated-models', async (event, tag, vramGB) => {
+  try { return curated.filter(tag, vramGB); } catch (e) { return { ok: false, error: e.message }; }
+});
+
+// ---- Cloud / third-party OpenAI-compatible providers ----
+// Test a provider by calling GET /models with the key. Never logs the key.
+// Pick image files for vision chat. Returns base64 data URLs so the renderer
+// can build OpenAI-style image_url content. Images stay in memory only.
+ipcMain.handle('pick-chat-images', async () => {
+  try {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择图片（可多选，需视觉模型 + mmproj）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }],
+    });
+    if (canceled || !filePaths || !filePaths.length) return { ok: false, canceled: true };
+    const images = [];
+    const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', bmp: 'image/bmp', gif: 'image/gif' };
+    for (const p of filePaths.slice(0, 6)) {
+      try {
+        const ext = path.extname(p).slice(1).toLowerCase();
+        const buf = fs.readFileSync(p);
+        if (buf.length > 12 * 1024 * 1024) continue; // skip >12MB images
+        images.push({
+          name: path.basename(p),
+          url: 'data:' + (MIME[ext] || 'image/jpeg') + ';base64,' + buf.toString('base64'),
+        });
+      } catch (_) {}
+    }
+    return { ok: true, images };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
+ipcMain.handle('provider-test', async (event, cfg) => {
+  const https = require('https');
+  const httpMod = require('http');
+  try {
+    const base = String((cfg && cfg.baseUrl) || '').trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(base)) return { ok: false, error: 'Base URL 必须以 http:// 或 https:// 开头' };
+    const checked = await validateProviderUrl(base);
+    if (!checked.ok) return { ok: false, error: checked.error };
+    const key = String((cfg && cfg.key) || '').trim();
+    if (!key) return { ok: false, error: '请填写 API Key' };
+    // Preserve the base path: `new URL('/models', base)` drops /v1, so a
+    // provider at https://host/v1 was tested at /models but actually called
+    // at /v1/chat/completions — "测试连接" failed while chat worked.
+    // Append to pathname so an existing query (Azure ?api-version=...) is kept.
+    const url = new URL(checked.url);
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/models';
+    const mod = url.protocol === 'https:' ? https : httpMod;
+    const body = await new Promise((resolve, reject) => {
+      const req = mod.request({
+        hostname: url.hostname, port: url.port || undefined,
+        // Pin to the IPs validated above. Without this, Node re-resolves the
+        // hostname and a rebinding domain could receive the Bearer key.
+        lookup: netGuard.pinnedLookup(checked.addresses),
+        path: url.pathname + url.search, method: 'GET',
+        headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' },
+        timeout: 15000,
+      }, (res) => {
+        let data = '';
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data.slice(0, 2000) }));
+      });
+      req.on('timeout', () => req.destroy(new Error('连接超时')));
+      req.on('error', reject);
+      req.end();
+    });
+    if (body.status === 200) {
+      let models = [];
+      try {
+        const j = JSON.parse(body.body);
+        models = Array.isArray(j.data) ? j.data.slice(0, 8).map((m) => m.id) : [];
+      } catch (_) {}
+      return { ok: true, models };
+    }
+    return { ok: false, error: 'HTTP ' + body.status + '：' + body.body.slice(0, 200) };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
 // ---- Model health check (tier probe + per-model profile) ----
-ipcMain.handle('model-check', async (event, modelPath, opts) => {
+ipcMain.handle('model-check', async (event, modelPath, opts, runId) => {
   try {
     const sender = event.sender;
     const report = await modelCheck.runCheck(modelPath, opts || {}, (p) => {
       if (!sender.isDestroyed()) sender.send('model-check-progress', p);
-    });
+    }, runId);
     return { ok: true, report };
   } catch (e) { return { ok: false, error: e.message }; }
 });
-ipcMain.handle('model-check-cancel', async () => {
-  try { modelCheck.cancelCheck(); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
+ipcMain.handle('model-check-cancel', async (event, runId) => {
+  try { modelCheck.cancelCheck(runId); return { ok: true }; } catch (e) { return { ok: false, error: e.message }; }
 });
 ipcMain.handle('model-profile-get', async (event, modelPath) => {
   try { return { ok: true, profile: modelCheck.getProfile(app.getPath('userData'), modelPath) }; }
@@ -1782,8 +2325,12 @@ ipcMain.handle('model-profile-remove', async (event, modelPath) => {
 // Start the built-in engine on a GGUF file.
 ipcMain.handle('engine-start', async (event, modelPath, opts) => {
   try {
-    return await engine.startEngine(modelPath, opts || {});
+    const merged = Object.assign({}, appSettings.engineTuning || {}, opts || {});
+    const r = await engine.startEngine(modelPath, merged);
+    if (!r || r.ok === false) telemetry.record('engine_start_fail');
+    return r;
   } catch (err) {
+    telemetry.record('engine_start_fail');
     return { ok: false, error: err.message };
   }
 });
@@ -1826,22 +2373,23 @@ ipcMain.handle('chat-abort', async (event, reqId) => {
 
 // Chat against the built-in engine (llama.cpp OpenAI-compatible endpoint).
 ipcMain.handle('engine-chat', async (event, messages, opts) => {
-  const sender = event.sender;
+  const reqId = (opts && opts.reqId) || '';
+  const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
+  const forwardThink = deltaForwarder(event.sender, 'chat-reasoning', reqId);
   try {
     const st = engine.engineStatus();
     if (!st.running) return { ok: false, error: '引擎未运行' };
     const callOpts = Object.assign({}, opts || {}, {
-      onReasoning: (think) => {
-        if (!sender.isDestroyed()) sender.send('chat-reasoning', { delta: think });
-      },
+      onReasoning: (think) => forwardThink(think),
     });
-    const result = await engine.streamChat(st.port, messages, (delta) => {
-      if (!sender.isDestroyed()) sender.send('chat-delta', { delta });
-    }, callOpts);
+    const result = await engine.streamChat(st.port, messages, (delta) => forward(delta), callOpts);
     return { ok: true, content: result.content, reasoning: result.reasoning, aborted: !!result.aborted };
   } catch (err) {
     logger.error('engine-chat failed', err);
     return { ok: false, error: err.message || String(err) };
+  } finally {
+    forward.stop();
+    forwardThink.stop();
   }
 });
 
@@ -1880,6 +2428,41 @@ ipcMain.handle('chat-detect', async () => {
   }
 });
 
+// Cloud / third-party OpenAI-compatible provider streaming. The key is read
+// from DPAPI-protected secrets here in the main process; renderer never sees
+// it except through this call.
+ipcMain.handle('provider-chat', async (event, providerId, messages, opts) => {
+  const reqId = (opts && opts.reqId) || '';
+  const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
+  const forwardThink = deltaForwarder(event.sender, 'chat-reasoning', reqId);
+  try {
+    const provider = (appSettings.providers || []).find((p) => p.id === providerId);
+    if (!provider) return { ok: false, error: '服务商不存在，请到设置里重新添加' };
+    // Never attach the stored bearer key to an endpoint that resolves into
+    // the user's LAN or a cloud metadata service (SSRF + credential leak).
+    const checked = await validateProviderUrl(provider.baseUrl);
+    if (!checked.ok) return { ok: false, error: checked.error };
+    const key = readSecret('provider:' + providerId);
+    const o = Object.assign({}, opts || {}, {
+      onReasoning: (think) => forwardThink(think),
+    });
+    const result = await chat.streamProvider(
+      { baseUrl: checked.url, model: provider.model, key, pinnedAddresses: checked.addresses },
+      messages,
+      (delta) => forward(delta),
+      o
+    );
+    return { ok: true, content: result.content, reasoning: result.reasoning || '', aborted: !!result.aborted };
+  } catch (err) {
+    logger.error('provider-chat failed', err);
+    telemetry.record('provider_fail');
+    return { ok: false, error: err.message || String(err) };
+  } finally {
+    forward.stop();
+    forwardThink.stop();
+  }
+});
+
 ipcMain.handle('chat-start-llama', async (event, modelPath, opts) => {
   try {
     return await chat.startLlamaServer(modelPath, opts);
@@ -1890,14 +2473,16 @@ ipcMain.handle('chat-start-llama', async (event, modelPath, opts) => {
 
 // Streaming chat: deltas are pushed to the renderer as 'chat-delta' events.
 ipcMain.handle('chat-send', async (event, backendKey, modelName, messages, opts) => {
-  const sender = event.sender;
+  const reqId = (opts && opts.reqId) || '';
+  const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
   try {
-    const result = await chat.streamChat(backendKey, modelName, messages, (delta) => {
-      if (!sender.isDestroyed()) sender.send('chat-delta', { delta });
-    }, opts);
+    const result = await chat.streamChat(backendKey, modelName, messages, (delta) => forward(delta), opts);
     return { ok: true, content: result.content, aborted: !!result.aborted };
   } catch (err) {
     logger.error('chat-send failed', err);
+    telemetry.record('chat_fail');
     return { ok: false, error: err.message || String(err) };
+  } finally {
+    forward.stop();
   }
 });
