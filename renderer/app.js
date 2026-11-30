@@ -4852,3 +4852,120 @@ async function runToolSearch() {
     });
   }
 })();
+
+// ===== In-app feedback window (POLISH v11) ================================
+// Compose locally → sanitize in main → preview → user opens a pre-filled
+// GitHub Issue draft. The app never posts anything on the user's behalf.
+(function initFeedbackWindow() {
+  const modal = document.getElementById('feedback-modal');
+  if (!modal) return;
+  const elTitle = document.getElementById('fb-title');
+  const elDetail = document.getElementById('fb-detail');
+  const elSteps = document.getElementById('fb-steps');
+  const elEnv = document.getElementById('fb-env');
+  const elCrash = document.getElementById('fb-crash');
+  const elPreview = document.getElementById('fb-preview');
+  const elStatus = document.getElementById('fb-status');
+  const submitBtn = document.getElementById('fb-submit-btn');
+  const tr = (key) => (typeof t === 'function' ? t(key) : key);
+  let fbType = 'bug';
+  let previewSeq = 0;
+  let previewTimer = null;
+
+  function currentPayload() {
+    return {
+      type: fbType,
+      title: elTitle ? elTitle.value : '',
+      detail: elDetail ? elDetail.value : '',
+      steps: elSteps ? elSteps.value : '',
+      includeEnv: !!(elEnv && elEnv.checked),
+      includeCrashes: !!(elCrash && elCrash.checked),
+    };
+  }
+  function setStatus(msg) { if (elStatus) elStatus.textContent = msg || ''; }
+  function showIssue(issue) {
+    if (elPreview) elPreview.textContent = (issue && issue.body) || tr('fb.emptyPreview');
+  }
+  async function refreshPreview() {
+    const seq = ++previewSeq;
+    try {
+      const r = await ML.feedbackPreview(currentPayload());
+      if (seq !== previewSeq || modal.classList.contains('hidden')) return;
+      if (r && r.ok) { showIssue(r); setStatus(''); }
+      else setStatus('预览失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) {
+      if (seq === previewSeq) setStatus('预览失败：' + e.message);
+    }
+  }
+  function schedulePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(refreshPreview, 280);
+  }
+  function closeFeedback() { modal.classList.add('hidden'); }
+
+  window.openFeedback = async function openFeedback() {
+    modal.classList.remove('hidden');
+    setStatus('');
+    showIssue(null);
+    if (elTitle) setTimeout(() => elTitle.focus(), 30);
+    await refreshPreview();
+  };
+
+  const typeWrap = document.getElementById('fb-types');
+  if (typeWrap) typeWrap.addEventListener('click', (e) => {
+    const btn = e.target && e.target.closest && e.target.closest('.fb-type');
+    if (!btn || !typeWrap.contains(btn)) return;
+    fbType = btn.dataset.type || 'other';
+    typeWrap.querySelectorAll('.fb-type').forEach((b) => b.classList.toggle('active', b === btn));
+    schedulePreview();
+  });
+  [elTitle, elDetail, elSteps, elEnv, elCrash].forEach((el) => {
+    if (el) el.addEventListener('input', schedulePreview);
+    if (el) el.addEventListener('change', schedulePreview);
+  });
+  const refreshBtn = document.getElementById('fb-refresh');
+  if (refreshBtn) refreshBtn.addEventListener('click', refreshPreview);
+  const closeBtn = document.getElementById('feedback-close');
+  if (closeBtn) closeBtn.addEventListener('click', closeFeedback);
+  const cancelBtn = document.getElementById('fb-cancel-btn');
+  if (cancelBtn) cancelBtn.addEventListener('click', closeFeedback);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeFeedback(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeFeedback();
+  });
+
+  [document.getElementById('rail-feedback'), document.getElementById('feedback-open-btn')]
+    .forEach((btn) => { if (btn) btn.addEventListener('click', () => window.openFeedback()); });
+
+  const copyBtn = document.getElementById('fb-copy-btn');
+  if (copyBtn) copyBtn.addEventListener('click', async () => {
+    try {
+      const r = await ML.feedbackPreview(currentPayload());
+      if (!r || !r.ok) throw new Error((r && r.error) || '未知错误');
+      await ML.copyText(r.body);
+      showToast(tr('fb.copied'));
+    } catch (e) { showToast('复制失败：' + e.message); }
+  });
+  const diagBtn = document.getElementById('fb-diag-btn');
+  if (diagBtn) diagBtn.addEventListener('click', async () => {
+    try {
+      const r = await ML.exportDiagnostics();
+      showToast(r && r.ok ? ('诊断包已保存到桌面：' + r.path) : ('失败：' + ((r && r.error) || '未知错误')));
+    } catch (e) { showToast('失败：' + e.message); }
+  });
+  if (submitBtn) submitBtn.addEventListener('click', async () => {
+    const payload = currentPayload();
+    if (!String(payload.title || '').trim()) {
+      showToast(tr('fb.needTitle'));
+      if (elTitle) elTitle.focus();
+      return;
+    }
+    submitBtn.disabled = true;
+    try {
+      const r = await ML.feedbackOpenIssue(payload);
+      if (r && r.ok) { showToast(tr('fb.submitted')); closeFeedback(); }
+      else showToast('打开失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) { showToast('失败：' + e.message); }
+    finally { submitBtn.disabled = false; }
+  });
+})();
