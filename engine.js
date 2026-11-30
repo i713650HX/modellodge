@@ -13,9 +13,41 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const ENGINE_DIR_NAME = 'llama';
+
+// ---- runtime capability probe --------------------------------------------
+// llama.cpp builds vary (bundled Vulkan / installed CUDA / LM Studio vendor).
+// Probe --help once per executable so we only pass flags the actual binary
+// understands — an unknown flag makes llama-server exit immediately.
+const capabilityCache = new Map();
+const PROBABLE_FLAGS = [
+  '--cache-type-k', '--cache-type-v', '--model-draft', '--draft',
+  '--parallel', '--flash-attn', '--threads', '--no-mmap',
+];
+function engineCapabilities(exe) {
+  if (!exe) return new Set();
+  if (capabilityCache.has(exe)) return capabilityCache.get(exe);
+  const found = new Set();
+  try {
+    const r = spawnSync(exe, ['--help'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    const text = ((r && r.stdout) || '') + ((r && r.stderr) || '');
+    for (const flag of PROBABLE_FLAGS) if (text.includes(flag)) found.add(flag);
+  } catch (_) { /* probe failed -> conservative defaults */ }
+  capabilityCache.set(exe, found);
+  return found;
+}
+// Engine-level tuning. Not a custom scheduler, but the knobs llama.cpp
+// already ships — exposed with auto-selection so users don't need to know them.
+const KV_TYPES = ['auto', 'f16', 'q8_0', 'q4_0', 'f32'];
+function resolveKvType(requested, gpuLayers, ctx) {
+  const v = KV_TYPES.includes(requested) ? requested : 'auto';
+  if (v !== 'auto') return v;
+  // Auto: q8_0 halves KV cache with negligible quality loss whenever VRAM or
+  // long context is a concern; short CPU-only runs stay at full f16.
+  return (gpuLayers >= 20 || ctx >= 8192) ? 'q8_0' : 'f16';
+}
 
 // ---- locating the runtime -------------------------------------------------
 
@@ -286,7 +318,35 @@ async function detectEngines() {
 
 // ---- running the engine ---------------------------------------------------
 
-let running = null; // { proc, port, model, dir, backend, label }
+let running = null; // { proc, port, model, dir, backend, label, preference }
+
+// Serialize engine starts. Two rapid "load model" clicks used to spawn two
+// llama-server processes; the second overwrote `running` and left an orphan
+// holding GPU memory. OOM retries call doStartEngine directly so they are not
+// blocked by this lock.
+// Keyed by target model so switching models mid-load can't hand back the wrong
+// model's promise. A monotonic generation lets stopEngine cancel an in-flight
+// start (otherwise it "self-restarts" after Stop).
+const startingByKey = new Map();
+// Global FIFO for ALL starts (including different models). Without it two
+// concurrent starts each spawned a server before `running` was set, orphaning
+// the slower one. A queued start with a stale generation is cancelled by the
+// in-loop check, so Stop still works.
+let startQueue = Promise.resolve();
+let startGeneration = 0;
+
+function engineLogWarn(message) {
+  try { require('./logger').warn(message); } catch (_) { /* audit scripts */ }
+}
+
+function notifyEngineCrash(info) {
+  try {
+    const { BrowserWindow } = require('electron');
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed()) w.webContents.send('engine-crashed', info || {});
+    }
+  } catch (_) { /* not running under Electron */ }
+}
 
 const activeRequests = new Map();
 
@@ -442,19 +502,72 @@ function nextGpuLayers(current) {
 // during warmup, so an out-of-memory condition fails here where we can retry
 // with fewer layers, instead of surfacing as a 500 on the first chat message.
 async function startEngine(modelPath, opts = {}) {
+  // Public entry point: collapse concurrent start requests for the SAME model
+  // into one. OOM retries bypass the lock via _internal.
+  // ALL starts are serialized through startQueue: two different models started
+  // at once both saw `running === null` before either reached /health, spawned
+  // two llama-servers, and the first one ready became an orphan holding VRAM
+  // (easy OOM + wrong model served). Queuing makes each start see the previous
+  // `running` and replace it correctly.
+  if (opts && opts._internal) return doStartEngine(modelPath, opts);
+  const preference = opts.backendPreference || 'auto';
+  const key = String(modelPath) + '|' + preference;
+  if (startingByKey.has(key)) return startingByKey.get(key);
+  const generation = startGeneration;
+  const run = () => doStartEngine(modelPath, { ...opts, _generation: generation });
+  const queued = startQueue.then(run, run);
+  startQueue = queued.catch(() => {});
+  const p = queued.finally(() => {
+    if (startingByKey.get(key) === p) startingByKey.delete(key);
+  });
+  startingByKey.set(key, p);
+  return p;
+}
+
+async function doStartEngine(modelPath, opts = {}) {
+  // Validate before spawn: a leading '-' would be parsed as a llama-server
+  // flag (argument injection), and a non-GGUF path is never loadable here.
+  if (typeof modelPath !== 'string' || !path.isAbsolute(modelPath) || modelPath.startsWith('-')) {
+    return { ok: false, error: '模型路径无效' };
+  }
+  try {
+    const st = fs.statSync(modelPath);
+    if (!st.isFile() || path.extname(modelPath).toLowerCase() !== '.gguf') {
+      return { ok: false, error: '模型文件无效（仅支持 GGUF）' };
+    }
+  } catch (_) {
+    return { ok: false, error: '模型文件不存在或无法访问' };
+  }
   const preference = opts.backendPreference || 'auto';
   const attempt = Number(opts._attempt) || 0;
   const ctx = Number(opts.ctx) || 4096;
   const gpuLayers = Number(opts.gpuLayers) || 0;
+  // Advanced tuning (all optional; safe defaults when omitted).
+  const kvType = resolveKvType(opts.kvCacheType, gpuLayers, ctx);
+  const draftModel = typeof opts.draftModel === 'string' && opts.draftModel && fs.existsSync(opts.draftModel)
+    ? opts.draftModel : '';
+  const parallel = Math.max(1, Math.min(16, Number(opts.parallel) || 1));
+  const flashAttn = !!opts.flashAttn;
+  const threads = Math.max(0, Math.min(64, Number(opts.threads) || 0));
+  const mmproj = typeof opts.mmproj === 'string' && opts.mmproj && fs.existsSync(opts.mmproj)
+    ? opts.mmproj : '';
+  const tuningKey = [kvType, draftModel, parallel, flashAttn, threads, mmproj].join('|');
 
   if (running) {
-    if (running.model === modelPath && running.backend === preference) {
+    // Compare the user's backend *preference*, not the resolved backend:
+    // 'auto' resolves to cuda/vulkan/cpu, so the old check never matched and
+    // reloaded an identical model on every chat switch (seconds of warmup).
+    if (running.model === modelPath && running.preference === preference && running.tuningKey === tuningKey) {
       return {
         ok: true, port: running.port, reused: true, backend: running.backend,
         label: running.label, gpuLayers: running.gpuLayers || 0, ctx: running.ctx || ctx,
       };
     }
-    stopEngine();
+    // Replacing a different running model must NOT bump the generation token:
+    // doStartEngine captured `myGeneration` from the caller, and a bump here
+    // would immediately invalidate it, so the second consecutive model switch
+    // was reported as "已取消". Only an explicit user Stop may cancel a start.
+    stopEngine({ _internalReplace: true });
   }
 
   const wantGpu = gpuLayers > 0;
@@ -473,6 +586,24 @@ async function startEngine(modelPath, opts = {}) {
   // so leaving it out silently offloaded every layer even in CPU mode.
   args.push('-ngl', String(effectiveLayers));
 
+  // Advanced knobs — only for flags this exact binary supports.
+  const caps = engineCapabilities(pick.exe);
+  if (kvType && kvType !== 'f16') {
+    if (caps.has('--cache-type-k')) args.push('--cache-type-k', kvType);
+    if (caps.has('--cache-type-v')) args.push('--cache-type-v', kvType);
+    // Some builds accept only the short forms.
+    if (!caps.has('--cache-type-k') && !caps.has('--cache-type-v')) {
+      args.push('-ctk', kvType, '-ctv', kvType);
+    }
+  }
+  if (draftModel && caps.has('--model-draft')) args.push('--model-draft', draftModel);
+  else if (draftModel && caps.has('--draft')) args.push('--draft', draftModel);
+  if (mmproj && caps.has('--mmproj')) args.push('--mmproj', mmproj);
+  else if (mmproj) args.push('--mmproj', mmproj); // llama.cpp vision builds all accept it
+  if (parallel > 1 && caps.has('--parallel')) args.push('--parallel', String(parallel));
+  if (flashAttn && caps.has('--flash-attn')) args.push('--flash-attn', 'on');
+  if (threads > 0 && caps.has('--threads')) args.push('--threads', String(threads));
+
   const env = { ...process.env };
   for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) delete env[k];
   if (pick.extraPath && pick.extraPath.length) {
@@ -490,13 +621,35 @@ async function startEngine(modelPath, opts = {}) {
   }
 
   let log = '';
+  let spawnError = null;
+  let startupExited = false;
+  // Use an integer token, not `|| 0`: generation 0 was falsy, so Stop during
+  // the very first start never invalidated it.
+  const myGeneration = Number.isInteger(opts._generation) ? opts._generation : -1;
   const cap = (buf) => { log = (log + buf.toString()).slice(-6000); };
   proc.stdout.on('data', cap);
   proc.stderr.on('data', cap);
-  proc.on('error', (e) => { log += '\n' + e.message; });
+  // A broken exe / bad path used to only append to the log, so the UI sat at
+  // "loading" for the full 180s deadline. Fail fast instead.
+  proc.on('error', (e) => { log += '\n' + e.message; spawnError = e; });
+  // Register exit immediately (not only after /health succeeds): a crash
+  // during warmup (CUDA DLL missing, OOM kill) must notify the UI too.
+  proc.once('exit', (code, signal) => {
+    if (proc.__mlStopped) return; // intentionally stopped/replaced
+    if (myGeneration >= 0 && myGeneration !== startGeneration) return; // cancelled by Stop
+    if (running && running.proc === proc) return; // healthy-handler owns this one
+    startupExited = true;
+    const reason = '引擎启动中退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
+    engineLogWarn(reason);
+    notifyEngineCrash({ reason, code, signal, phase: 'startup' });
+  });
 
   // Retry a CUDA OOM by stepping down -ngl, then the context, then CPU.
   const fail = async (error) => {
+    // Mark our own kill as intentional. Otherwise the startup-phase exit
+    // handler reported a crash for a process WE just killed on timeout /
+    // spawn error — users saw "引擎启动中退出" for a normal retry.
+    proc.__mlStopped = true;
     try { proc.kill(); } catch (e) {}
     if (isCudaOom(error) && attempt < 6) {
       let next = null;
@@ -512,7 +665,7 @@ async function startEngine(modelPath, opts = {}) {
         next = { gpuLayers: 0, ctx, backendPreference: 'cpu' };
       }
       if (next) {
-        const retried = await startEngine(modelPath, { ...opts, ...next, _attempt: attempt + 1 });
+        const retried = await doStartEngine(modelPath, { ...opts, ...next, _attempt: attempt + 1, _internal: true, _deadline: deadline, _generation: myGeneration });
         if (retried.ok) {
           // Report the FINAL settings, not just this step of the ladder.
           return { ...retried, message: '显存不足，已自动降级到 ' + (retried.gpuLayers || 0) + ' 层 / ' + (retried.ctx || ctx) + ' 上下文启动成功' };
@@ -523,10 +676,19 @@ async function startEngine(modelPath, opts = {}) {
     return { ok: false, error, backend: pick.backend, gpuLayers: effectiveLayers, ctx };
   };
 
-  const deadline = Date.now() + (opts.timeout || 180000);
+  // Shared deadline across the whole OOM ladder: each retry used to get its
+  // own 180s, so a hanging process could keep the UI at "loading" for ~21min.
+  const deadline = opts._deadline || (Date.now() + (opts.timeout || 180000));
   let lastErr = '';
   while (Date.now() < deadline) {
-    if (proc.exitCode !== null) {
+    if (myGeneration >= 0 && myGeneration !== startGeneration) {
+      try { proc.kill(); } catch (e) {}
+      return { ok: false, error: '已取消', cancelled: true };
+    }
+    if (spawnError) {
+      return await fail('引擎进程启动失败：' + spawnError.message);
+    }
+    if (proc.exitCode !== null || startupExited) {
       return await fail('引擎进程已退出：\n' + (log.slice(-600) || '未知错误'));
     }
     try {
@@ -535,8 +697,18 @@ async function startEngine(modelPath, opts = {}) {
         running = {
           proc, port, model: modelPath, dir: pick.dir, log,
           backend: pick.backend, label: pick.label, accel: pick.accel,
-          gpuLayers: effectiveLayers, ctx,
+          preference, gpuLayers: effectiveLayers, ctx, tuningKey,
+          kvType, draftModel, parallel, flashAttn, threads, mmproj,
         };
+        // A crashed engine used to leave `running` pointing at a dead port:
+        // chat errored and the API gateway proxied to a dead socket forever.
+        proc.once('exit', (code, signal) => {
+          if (!running || running.proc !== proc) return; // stopped/replaced already
+          running = null;
+          const reason = '引擎进程已退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
+          engineLogWarn(reason);
+          notifyEngineCrash({ reason, code, signal });
+        });
         return {
           ok: true, port, gpu: effectiveLayers > 0,
           backend: pick.backend, label: pick.label, gpuLayers: effectiveLayers, ctx,
@@ -548,8 +720,18 @@ async function startEngine(modelPath, opts = {}) {
   return await fail('引擎启动超时' + (lastErr ? '（' + lastErr + '）' : '') + '\n' + log.slice(-400));
 }
 
-function stopEngine() {
+function stopEngine(opts = {}) {
+  // Invalidate any in-flight start. Without the generation bump, a start still
+  // polling /health would write `running` again after Stop — the engine appeared
+  // to "restart itself" and release the input while still loading.
+  // An internal model switch passes _internalReplace: it kills the old process
+  // but must keep the new start's generation token valid.
+  if (!opts._internalReplace) startGeneration++;
+  startingByKey.clear();
   if (!running) return { ok: true };
+  // Mark an intentional kill so the startup-phase exit handler doesn't report
+  // it as a crash (it can no longer rely on the generation bump for switches).
+  running.proc.__mlStopped = true;
   try { running.proc.kill(); } catch (e) {}
   running = null;
   return { ok: true };
@@ -560,6 +742,10 @@ function engineStatus() {
   return {
     running: true, port: running.port, model: running.model,
     backend: running.backend, label: running.label,
+    gpuLayers: running.gpuLayers || 0, ctx: running.ctx || 0,
+    kvType: running.kvType, draftModel: running.draftModel || '',
+    parallel: running.parallel || 1, flashAttn: !!running.flashAttn,
+    mmproj: running.mmproj || '',
   };
 }
 
@@ -591,6 +777,7 @@ function streamChat(port, messages, onDelta, opts = {}) {
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     }, (res) => {
       if (res.statusCode !== 200) {
+        if (reqId) activeRequests.delete(reqId); // no leak on failed responses
         let err = '';
         res.setEncoding('utf8');
         res.on('data', (c) => { err += c; });
@@ -648,4 +835,5 @@ module.exports = {
   hasCudaRuntime, nvidiaDriverVersion, cudaDriverWarning, driverMajor,
   defaultContext, suggestGpuLayers, isCudaOom, nextGpuLayers,
   portFree, pickPort, hasNvidia, pickEngine,
+  engineCapabilities, resolveKvType, KV_TYPES,
 };
