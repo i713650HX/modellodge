@@ -1963,6 +1963,38 @@ ipcMain.handle('crash-open-issue', async (event, ids) => {
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
+// ---- In-app feedback window ---------------------------------------------
+// Preview and submit both build the same sanitized Issue. "Submit" only opens
+// a pre-filled draft in the browser — the app never posts anything itself.
+function feedbackContext() {
+  let crashes = [];
+  try {
+    crashes = crashReport.list().slice(0, 3).map((r) => ({
+      time: r.time, type: r.type, version: r.version,
+    }));
+  } catch (_) {}
+  return {
+    version: APP_VERSION,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    chrome: process.versions.chrome,
+    platform: os.platform(),
+    arch: os.arch(),
+    crashes,
+  };
+}
+ipcMain.handle('feedback-preview', async (event, payload) => {
+  try { return { ok: true, ...crashReport.feedbackIssue(payload, feedbackContext()) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('feedback-open-issue', async (event, payload) => {
+  try {
+    const issue = crashReport.feedbackIssue(payload, feedbackContext());
+    await shell.openExternal(issue.url);
+    return { ok: true, ...issue };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
 // ---- Optional anonymous telemetry (opt-in) ----
 ipcMain.handle('telemetry-status', async () => telemetry.status());
 ipcMain.handle('telemetry-configure', async (event, cfg) => {
