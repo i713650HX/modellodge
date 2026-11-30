@@ -6,6 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const netGuard = require('./net-guard');
 
 const SOURCES = {
   hf: { name: 'Hugging Face', api: 'https://huggingface.co', web: 'https://huggingface.co' },
@@ -203,14 +204,22 @@ async function searchModels(query, sourceKey, limit = 30, typeFilter = '') {
 // cache the raw payload for a short window and serve both from it.
 const repoCache = new Map(); // key -> { at, data }
 const REPO_CACHE_MS = 30000;
+const REPO_CACHE_MAX = 100; // each payload can be hundreds of KB
 
 async function fetchRepoPayload(repoId, sourceKey) {
   const key = sourceKey + '|' + repoId;
+  const now = Date.now();
   const hit = repoCache.get(key);
-  if (hit && Date.now() - hit.at < REPO_CACHE_MS) return hit.data;
+  if (hit && now - hit.at < REPO_CACHE_MS) return hit.data;
   const src = SOURCES[sourceKey] || SOURCES.mirror;
   const data = await getJSON(src.api + '/api/models/' + repoId + '?blobs=true');
-  repoCache.set(key, { at: Date.now(), data });
+  // Expired entries were never evicted: browsing many repos grew the map
+  // without bound. Prune on write and cap to a small LRU-ish window.
+  for (const [k, v] of repoCache) if (now - v.at >= REPO_CACHE_MS) repoCache.delete(k);
+  if (repoCache.size >= REPO_CACHE_MAX && !repoCache.has(key)) {
+    repoCache.delete(repoCache.keys().next().value); // oldest insertion first
+  }
+  repoCache.set(key, { at: now, data });
   return data;
 }
 
@@ -420,7 +429,10 @@ function requestOnce(url, opts, redirects = 0) {
       method: opts.method || 'GET',
       headers: opts.headers || {},
       agent: agentFor(url),
-    }, (res) => {
+      // Pin to the IP validated at task intake (direct-URL downloads). A
+      // rebinding domain cannot redirect the socket to LAN/metadata mid-flight.
+      lookup: opts.lookup,
+    }, async (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();
@@ -429,26 +441,58 @@ function requestOnce(url, opts, redirects = 0) {
         if (nextOpts.headers.Authorization && !authHeaders(hfToken, next).Authorization) {
           delete nextOpts.headers.Authorization;
         }
+        // A redirect to a different host must be re-validated AND re-pinned.
+        // Dropping lookup and reusing the hostname let a rebinding domain
+        // resolve to 169.254.169.254 on the second lookup (SSRF). Literal-IP
+        // checks alone never catch a hostname.
+        try {
+          const nh = new URL(next).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          const oh = new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          if (nh !== oh) {
+            const checked = await netGuard.resolveSafeHost(nh);
+            if (!checked.ok) return reject(new Error('重定向目标指向内网或云元数据，已拒绝'));
+            nextOpts.lookup = netGuard.pinnedLookup(checked.addresses);
+          }
+          // Same-host redirect keeps the already-pinned lookup, but still
+          // reject if a literal private IP slipped into the Location header.
+          if (netGuard.isBlockedIp(nh)) return reject(new Error('重定向目标指向内网或云元数据，已拒绝'));
+        } catch (e) { return reject(e instanceof Error ? e : new Error('重定向校验失败')); }
         return requestOnce(next, nextOpts, redirects + 1).then(resolve, reject);
       }
       resolve(res);
     });
     req.on('error', reject);
+    // A server that accepts the socket but never sends headers used to hang
+    // forever — the stall watchdog only starts after headers arrive.
+    req.setTimeout(30000, () => req.destroy(new Error('request header timeout')));
     if (opts.body) req.write(opts.body);
     req.end();
   });
 }
 
 // HEAD request to learn remote file size + Range support (follows redirects).
-function headFileInfo(url, redirects = 0) {
+function headFileInfo(url, redirects = 0, lookup) {
   return new Promise((resolve) => {
     if (redirects > 8) return resolve({ length: null, acceptRanges: '' });
     const lib = url.startsWith('https:') ? https : http;
-    const req = lib.request(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) }, agent: agentFor(url) }, (res) => {
+    const req = lib.request(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) }, agent: agentFor(url), lookup }, async (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();
-        return headFileInfo(next, redirects + 1).then(resolve);
+        // Same hardening as requestOnce: re-validate + re-pin cross-host
+        // redirects instead of dropping lookup and resolving the hostname twice.
+        let nextLookup = lookup;
+        try {
+          const nh = new URL(next).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          const oh = new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          if (netGuard.isBlockedIp(nh)) return resolve({ length: null, acceptRanges: '' });
+          if (nh !== oh) {
+            const checked = await netGuard.resolveSafeHost(nh);
+            if (!checked.ok) return resolve({ length: null, acceptRanges: '' });
+            nextLookup = netGuard.pinnedLookup(checked.addresses);
+          }
+        } catch (_) { return resolve({ length: null, acceptRanges: '' }); }
+        return headFileInfo(next, redirects + 1, nextLookup).then(resolve);
       }
       res.resume();
       const len = parseInt(res.headers['content-length'], 10);
@@ -463,8 +507,8 @@ function headFileInfo(url, redirects = 0) {
   });
 }
 // Backwards-compatible helper used by the single-stream path.
-function headContentLength(url) {
-  return headFileInfo(url).then((i) => i.length);
+function headContentLength(url, lookup) {
+  return headFileInfo(url, 0, lookup).then((i) => i.length);
 }
 
 // SECURITY: normalize every file name before it touches the filesystem.
@@ -547,7 +591,12 @@ async function downloadFile(task, onProgress) {
   const groupTotalKnown = groupTotal > 0;
   if (!groupTotal) groupTotal = planned.length;
 
+  // A second start with the same id used to overwrite the control block:
+  // cancel/pause then hit the new task while the old one kept writing the
+  // same file, and the old finally block deleted the new task's entry.
+  if (activeDownloads.has(id)) return { ok: false, error: '该下载任务已在进行中' };
   const ctrl = { cancelled: false, paused: false, pauseResolvers: [], stream: null, streams: [] };
+  ctrl.cancelPromise = new Promise((resolve) => { ctrl.cancelTrigger = resolve; });
   activeDownloads.set(id, ctrl);
 
   let groupLoaded = 0;
@@ -573,14 +622,18 @@ async function downloadFile(task, onProgress) {
       total: groupTotalKnown ? groupTotal : doneTotal, speed: 0 });
     return { ok: true, path: planned[0].destPath, files: planned.map((p) => p.destPath) };
   } finally {
-    activeDownloads.delete(id);
+    if (activeDownloads.get(id) === ctrl) activeDownloads.delete(id);
   }
 }
 
 // Build the list of concrete files to fetch for a task.
 function buildDownloadEntries(task) {
   if (task.url) {
-    return [{ fileName: task.fileName || fileNameFromUrl(task.url), url: task.url, size: task.size || 0 }];
+    return [{
+      fileName: task.fileName || fileNameFromUrl(task.url),
+      url: task.url, size: task.size || 0,
+      lookup: task.lookup, // pinned IP from main's SSRF validation
+    }];
   }
   if (Array.isArray(task.files) && task.files.length) {
     return task.files.map((f) => ({
@@ -608,8 +661,9 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   const destPath = p.destPath;
   const partPath = p.partPath;
   const url = p.url;
+  const lookup = p.lookup; // pinned IP from SSRF-validated direct URL
 
-  const info = await headFileInfo(url);
+  const info = await headFileInfo(url, 0, lookup);
   const total = info.length || p.size || 0;
   const rangeOk = /bytes/i.test(info.acceptRanges || '');
   if (!total || total < MIN_MULTI_BYTES || !rangeOk) {
@@ -622,9 +676,31 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   const segPaths = Array.from({ length: n }, (_, i) => partPath + '.seg' + i);
   const segLoaded = new Array(n).fill(0);
 
-  // A leftover legacy single-stream .part is not valid segment state.
+  // Honor the same conflict policy as the single-stream path. Without this,
+  // the final renameSync would overwrite an existing model even under 'skip'.
+  const hasSegments = segPaths.some((f) => fs.existsSync(f));
+  if (fs.existsSync(destPath) && !fs.existsSync(partPath) && !hasSegments) {
+    const localSize = fs.statSync(destPath).size;
+    if (localSize === total) {
+      if (conflict === 'overwrite') {
+        try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+      } else {
+        // setBase already folded localSize into groupLoaded; a second
+        // onProgress(localSize,...) here double-counted the skipped file.
+        setBase(localSize);
+        return { ok: true, skipped: true };
+      }
+    } else {
+      try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // A leftover single-stream .part is not valid segment state — but it holds
+  // real downloaded bytes. Deleting it silently threw away hours of progress
+  // when the user simply raised the thread count. Fall back to the single
+  // stream path, which knows how to resume from .part via Range.
   if (fs.existsSync(partPath) && !segPaths.some((sp) => fs.existsSync(sp))) {
-    try { fs.unlinkSync(partPath); } catch (e) { /* ignore */ }
+    return downloadOneFile(p, ctrl, conflict, onProgress, setBase);
   }
   for (let i = 0; i < n; i++) {
     const start = i * segSize;
@@ -664,7 +740,7 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
       const from = start + already;
       const headers = { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url), Range: 'bytes=' + from + '-' + end };
       let res;
-      try { res = await requestOnce(url, { headers }); }
+      try { res = await requestOnce(url, { headers, lookup }); }
       catch (e) { if (attempt === 3) throw e; continue; }
       if (res.statusCode === 206) {
         const m = String(res.headers['content-range'] || '').match(/bytes (\d+)-(\d+)\/(\d+)/);
@@ -688,8 +764,10 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
         };
         const stream = fs.createWriteStream(segPath, { flags: already > 0 ? 'a' : 'w' });
         streams.push(res);
+        ctrl.streams.push(res); // so pauseDownload/resumeDownload can reach segments
         let written = 0;
         let lastDataAt = Date.now();
+        ctrl.pauseResolvers.push(() => { lastDataAt = Date.now(); });
         (async () => {
           try {
             for await (const chunk of res) {
@@ -722,6 +800,7 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
         })();
         watchdog = setInterval(() => {
           if (ctrl.cancelled || rangeRejected) { res.destroy(); return finish('cancel'); }
+          if (ctrl.paused) { lastDataAt = Date.now(); return; } // paused != stalled
           if (Date.now() - lastDataAt < 8000) return;
           res.destroy();
           finish('stall');
@@ -729,6 +808,8 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
       });
       const at = streams.indexOf(res);
       if (at >= 0) streams.splice(at, 1);
+      const cat = ctrl.streams.indexOf(res);
+      if (cat >= 0) ctrl.streams.splice(cat, 1);
       if (result.kind === 'cancel') return;
       if (result.kind === 'ok') return;
       if (attempt === 3) throw result.error || new Error('segment stalled');
@@ -737,6 +818,15 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
 
   try {
     await Promise.all(Array.from({ length: n }, (_, i) => downloadSegment(i)));
+  } catch (e) {
+    // One segment failed permanently: cancel the others too. Promise.all
+    // rejects immediately on the first failure, leaving the remaining for-await
+    // loops + watchdogs running and their sockets open, with no way to cancel
+    // (downloadFile's finally already removed this ctrl from activeDownloads).
+    ctrl.cancelled = true;
+    for (const s of streams.concat(ctrl.streams)) { try { s.destroy(); } catch (_) {} }
+    for (const sp of segPaths) { try { fs.unlinkSync(sp); } catch (_) {} }
+    throw e;
   } finally {
     clearInterval(timer);
   }
@@ -770,8 +860,11 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   }
 
   fs.renameSync(partPath, destPath);
+  // setBase already added this file's bytes to the group counter; calling
+  // onProgress(total,...) here double-counted it (groupLoaded + total), so
+  // the bar jumped over 100% and then fell back. The group 'done' event
+  // reports the authoritative groupLoaded next.
   setBase(total);
-  onProgress(total, total, 0);
   return { ok: true };
 }
 
@@ -782,18 +875,20 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
   const destPath = p.destPath;
   const partPath = p.partPath;
   const url = p.url;
+  const lookup = p.lookup; // pinned IP from SSRF-validated direct URL
 
   // Existing final file: verify size, then honor conflict policy.
   if (fs.existsSync(destPath) && !fs.existsSync(partPath)) {
     const localSize = fs.statSync(destPath).size;
-    const remoteSize = await headContentLength(url);
+    const remoteSize = await headContentLength(url, lookup);
     const valid = remoteSize === null || localSize === remoteSize;
     if (valid) {
       if (conflict === 'overwrite') {
         try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
       } else {
+        // setBase already folded localSize into groupLoaded; a second
+        // onProgress(localSize,...) here double-counted the skipped file.
         setBase(localSize);
-        onProgress(localSize, localSize, 0);
         return { ok: true, skipped: true };
       }
     } else {
@@ -816,15 +911,26 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     const headers = { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) };
     if (startByte > 0) headers.Range = 'bytes=' + startByte + '-';
 
-    let res = await requestOnce(url, { headers });
+    let res = await requestOnce(url, { headers, lookup });
     if (startByte > 0 && res.statusCode === 200) { startByte = 0; mode = 'w'; }
     else if (res.statusCode === 416) {
       res.resume();
-      if (fs.existsSync(partPath)) fs.renameSync(partPath, destPath);
-      const sz = fs.statSync(destPath).size;
-      setBase(sz);
-      onProgress(sz, sz, 0);
-      return { ok: true };
+      // 416 means the server has nothing past our Range. Normally the .part
+      // file is complete — finalize it. But if the .part was deleted by an
+      // external tool/antivirus, don't statSync a missing file: restart cleanly.
+      if (fs.existsSync(partPath)) {
+        try { fs.renameSync(partPath, destPath); } catch (_) {}
+      }
+      if (fs.existsSync(destPath)) {
+        const sz = fs.statSync(destPath).size;
+        setBase(sz);
+        return { ok: true };
+      }
+      // No local copy at all: retry this attempt from byte 0 with no Range.
+      startByte = 0; mode = 'w';
+      delete headers.Range;
+      res.destroy();
+      continue;
     } else if (res.statusCode !== 200 && res.statusCode !== 206) {
       res.resume();
       throw new Error('HTTP ' + res.statusCode);
@@ -843,7 +949,7 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     if (startByte > 0 && totalBytes > 0 && startByte >= totalBytes) {
       startByte = 0; mode = 'w';
       res.destroy();
-      const res2 = await requestOnce(url, { headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) } });
+      const res2 = await requestOnce(url, { headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) }, lookup });
       res = res2;
       if (res.statusCode !== 200 && res.statusCode !== 206) {
         res.resume(); throw new Error('HTTP ' + res.statusCode);
@@ -865,16 +971,18 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
       let lastReport = Date.now();
       let lastLoaded = startByte;
       let lastDataAt = Date.now();
-      let drainWaiter = null;
 
-      stream.on('drain', () => { if (drainWaiter) { const w = drainWaiter; drainWaiter = null; w(); } });
-      const waitDrain = () => new Promise((r) => { drainWaiter = r; });
+      // Proper backpressure: pause the *source* on a false write and resume it
+      // on 'drain'. The old code awaited a single drainWaiter slot inside an
+      // async 'data' handler — concurrent events overwrote the slot and left
+      // resolvers hanging, corrupting progress and causing write-after-end.
+      stream.on('drain', () => { if (!ctrl.cancelled && !ctrl.paused && typeof res.resume === 'function') res.resume(); });
 
-      res.on('data', async (chunk) => {
+      res.on('data', (chunk) => {
         if (ctrl.cancelled) { res.destroy(); stream.destroy(); return finish('cancel'); }
         lastDataAt = Date.now();
-        if (!stream.write(chunk)) await waitDrain();
         loaded += chunk.length;
+        if (!stream.write(chunk) && !ctrl.cancelled && typeof res.pause === 'function') res.pause();
         const now = Date.now();
         if (now - lastReport >= 500) {
           const speed = Math.round((loaded - lastLoaded) / ((now - lastReport) / 1000));
@@ -886,9 +994,18 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
       res.on('error', (e) => { try { stream.destroy(); } catch (_) {} finish('error', { error: e }); });
       stream.on('error', (e) => finish('error', { error: e }));
 
-      // watchdog: no bytes for STALL_MS => destroy this attempt, mark stalled
+      // watchdog: no bytes for STALL_MS => destroy this attempt, mark stalled.
+      // A paused download legitimately produces no bytes — keep pushing the
+      // timestamp forward so pausing never looks like a stall (and never
+      // silently resumes by retrying with an unpaused response).
       const watchdog = setInterval(() => {
-        if (ctrl.cancelled) return;
+        if (ctrl.cancelled) {
+          res.destroy();
+          try { stream.destroy(); } catch (_) {}
+          finish('cancel');
+          return;
+        }
+        if (ctrl.paused) { lastDataAt = Date.now(); return; }
         if (Date.now() - lastDataAt < STALL_MS) return;
         onProgress(loaded, totalBytes, 0);
         res.destroy();
@@ -922,6 +1039,7 @@ function cancelDownload(id) {
     ctrl.paused = false;
     ctrl.pauseResolvers.forEach((r) => r());
     ctrl.pauseResolvers = [];
+    if (typeof ctrl.cancelTrigger === 'function') ctrl.cancelTrigger();
     return true;
   }
   return false;
