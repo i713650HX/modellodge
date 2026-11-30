@@ -1,14 +1,32 @@
 # ModelLodge
 
-**最省心的本地中文 AI，一键变成 API 后端给别的工具调用。**
+**本地大模型管理器 / Local LLM Model Manager（Windows）——下载、管理、运行 GGUF 模型，并一键变成 OpenAI 兼容 API 后端。**
 
-下载 GGUF 就能直接聊天、读文档、联网查资料；装好后在设置里打开开关，Cherry Studio / Continue / Cursor 填个地址就能调用你本机显卡上的模型。中文细节、CUDA 档位、显存自适应都调好了，不用你配一堆参数。
+ModelLodge 是一个本地模型管理器（local model manager），和 LM Studio / Ollama 同类，但更偏"模型管理 + 开箱即用"：从 Hugging Face / ModelScope 搜索下载 GGUF（断点续传、哈希校验、按显存挑量化），在本机按磁盘分组管理模型文件，选中即加载聊天、读文档、联网查资料；装好后打开开关，Cherry Studio / Continue / Cursor 填个地址就能调用你本机显卡上的模型。中文细节、CUDA 档位、显存自适应都调好了，不用配一堆参数。
 
 默认离线、零隐蔽遥测、无需注册账号。
+
+关键词：**local LLM manager · GGUF model manager · offline AI desktop · Hugging Face / ModelScope downloader · llama.cpp · OpenAI-compatible API · VRAM fit · Windows**
 
 Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可选组件包，N 卡按需导入。
 
 > **Windows 提示「未知发布者 / SmartScreen」怎么办？** 这是个人开发者构建、没有购买代码签名证书导致的正常提示，**不是病毒**。请按下方 [安装与校验](#安装与校验) 核对 SHA256 一致后，点「更多信息」→「仍要运行」即可。
+
+---
+
+## 与同类工具的定位差异
+
+本地模型管理器这一品类里，不同工具侧重不同。ModelLodge 的定位是**"下载与管理模型 + 开箱即用的中文 AI + 顺手当 API 后端"三合一**，只装一个软件就够：
+
+| 工具 | 主要形态 | 侧重点 | ModelLodge 的不同点 |
+| --- | --- | --- | --- |
+| LM Studio | 桌面 GUI | 模型浏览 + 聊天，闭源 | 我们开源可审计；多了文档解析、联网搜索、办公文件导出、OpenAI API 后端 |
+| Ollama | 命令行 / 服务 | 模型运行与 API | 我们有图形界面、显存自适应档位、可视化下载与模型管理，不用敲命令 |
+| strata-manager | Tauri 桌面 | 绑定 Strata 引擎、基准排行榜 | 我们兼容通用 GGUF，可把本机同一份模型开放给 Cherry / Cursor 等外部工具调用 |
+| hfdesk / hf-cache-manager | 下载 / 缓存工具 | 只管下载与缓存 | 我们下载之后直接能聊、能读文档、能出 Word/Excel/PDF，不只是管文件 |
+| omm | CLI + Web | 一份模型多运行器共用 | 我们全图形界面完成，并额外提供知识库、笔记、工作面板等生产力能力 |
+
+一句话：**如果你要的是"一个本地模型管理器，下载好就能用、还能喂给别的 AI 工具、顺带处理办公文档"，ModelLodge 就是冲这个做的。** 不需要再单独装下载器 + 聊天客户端 + API 转发三套东西。
 
 ---
 
