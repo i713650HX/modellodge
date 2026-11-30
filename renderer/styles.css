@@ -1751,3 +1751,376 @@ body { font-size: 14px; line-height: 1.5; }
   margin-top:7px; max-height:260px; overflow-y:auto;
   white-space:pre-wrap; word-break:break-word; opacity:.85;
 }
+
+/* ===== POLISH v8.0 — platform capabilities (engine tuning / providers / KB / vision / curated) ===== */
+.provider-item, .chat-image-chips { display:flex; align-items:center; gap:8px; }
+.provider-item {
+  justify-content:space-between; padding:7px 9px; margin-bottom:6px;
+  border-radius:8px; background:rgba(128,138,160,.08);
+  border:1px solid rgba(128,138,160,.14); font-size:12px;
+}
+.provider-item.active { border-color:rgba(59,130,246,.5); background:rgba(59,130,246,.08); }
+.provider-item > span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-image-chips { flex-wrap:wrap; margin:6px 14px 0; }
+.chat-image-chip {
+  display:inline-flex; align-items:center; gap:6px; padding:3px 7px 3px 3px;
+  border-radius:8px; background:rgba(128,138,160,.1); font-size:11px;
+  border:1px solid rgba(128,138,160,.18);
+}
+.chat-image-chip img { width:30px; height:30px; object-fit:cover; border-radius:5px; }
+.chat-image-chip button { border:0; background:none; cursor:pointer; font-size:14px; opacity:.6; padding:0 2px; }
+.chat-image-chip button:hover { opacity:1; }
+.chat-attach-btn svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.7; }
+.curated-chip { margin:0 4px 4px 0; font-size:11px; }
+.settings-gpus .provider-item button { margin-left:4px; }
+
+/* ===== POLISH v8.1 — product layer (onboarding / update / feedback / telemetry) ===== */
+.onboarding-steps { display:flex; gap:8px; justify-content:center; margin:4px 0 18px; }
+.onboarding-dot { width:9px; height:9px; border-radius:50%; background:rgba(128,138,160,.3); transition:.2s; }
+.onboarding-dot.active { background:#3b82f6; }
+.onboarding-step h3 { margin:0 0 10px; font-size:15px; font-weight:600; }
+.onboarding-step p { margin:0; line-height:1.6; }
+.onboarding-nav { display:flex; gap:8px; justify-content:flex-end; margin-top:22px; }
+.onboarding-step.hidden { display:none; }
+
+/* ===== POLISH v8.2 — office export dropdown ===== */
+.export-wrap { position:relative; flex:1; }
+.export-wrap > .secondary-btn { width:100%; }
+.export-menu {
+  position:absolute; bottom:calc(100% + 6px); left:0; right:0; z-index:40;
+  background:var(--card, #fff); border:1px solid rgba(128,138,160,.22);
+  border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.16);
+  padding:5px; display:flex; flex-direction:column; gap:2px;
+}
+.export-menu.hidden { display:none; }
+.export-menu button {
+  border:0; background:none; text-align:left; cursor:pointer;
+  padding:8px 10px; border-radius:6px; font-size:12px; color:var(--text, #333);
+}
+.export-menu button:hover { background:rgba(128,138,160,.12); }
+
+/* ===== POLISH v8.3 — rich markdown chat rendering (Cherry/LM parity) ===== */
+.chat-bubble.chat-md { white-space: normal; }
+.chat-md .md-h { margin:.5em 0 .3em; font-weight:650; line-height:1.35; color:var(--text); }
+.chat-md h1.md-h{font-size:1.3em} .chat-md h2.md-h{font-size:1.15em} .chat-md h3.md-h{font-size:1.05em}
+.chat-md p { margin:.42em 0; line-height:1.62; }
+.chat-md .md-code { background:rgba(128,138,160,.16); padding:1px 5px; border-radius:4px; font-size:.92em; font-family:ui-monospace,Consolas,monospace; }
+.chat-md .md-pre { background:rgba(128,138,160,.1); border:1px solid rgba(128,138,160,.18); border-radius:8px; padding:10px 12px; overflow:auto; margin:.5em 0; font-size:12px; line-height:1.5; }
+.chat-md .md-pre code { font-family:ui-monospace,Consolas,monospace; background:none; padding:0; }
+.chat-md .md-quote { margin:.5em 0; padding:2px 0 2px 12px; border-left:3px solid var(--accent,#0a84ff); color:var(--text-secondary); }
+.chat-md .md-list { margin:.4em 0; padding-left:1.4em; line-height:1.6; }
+.chat-md .md-list li { margin:2px 0; }
+.chat-md .md-hr { border:0; border-top:1px solid var(--border); margin:.7em 0; }
+.chat-md .md-link { color:var(--accent,#0a84ff); text-decoration:none; }
+.chat-md .md-link:hover { text-decoration:underline; }
+.chat-md .md-table-wrap { overflow-x:auto; margin:.55em 0; border-radius:8px; border:1px solid var(--border); }
+.chat-md .md-table { border-collapse:collapse; width:100%; font-size:12.5px; }
+.chat-md .md-table th, .chat-md .md-table td { border:1px solid var(--border); padding:6px 10px; text-align:left; }
+.chat-md .md-table th { background:rgba(128,138,160,.1); font-weight:650; }
+.chat-md .md-table tbody tr:nth-child(even) { background:rgba(128,138,160,.045); }
+
+/* ===== POLISH v8.4 — work panel (timeline + artifacts) ===== */
+.work-panel { width:230px; flex:none; display:flex; flex-direction:column; border-left:1px solid var(--border); background:rgba(128,138,160,.035); min-height:0; }
+.work-panel.hidden { display:none; }
+.work-panel.collapsed { width:34px; }
+.wp-head { display:flex; align-items:center; justify-content:space-between; padding:12px 10px; font-size:12px; font-weight:600; border-bottom:1px solid var(--border); }
+.wp-collapse { border:0; background:none; cursor:pointer; font-size:18px; line-height:1; color:var(--text-secondary); padding:0 4px; }
+.wp-collapse:hover { color:var(--text); }
+.wp-body { flex:1; overflow:auto; padding:8px 10px; }
+.wp-body.hidden { display:none; }
+.wp-section { margin-bottom:16px; }
+.wp-section-title { font-size:11px; font-weight:650; color:var(--text-secondary); margin-bottom:6px; display:flex; justify-content:space-between; }
+.wp-status { font-weight:400; color:var(--accent,#0a84ff); }
+.wp-count { color:var(--text-tertiary); font-weight:400; }
+.wp-timeline, .wp-artifacts { display:flex; flex-direction:column; gap:4px; }
+.wp-empty { font-size:11px; color:var(--text-tertiary); padding:10px 4px; text-align:center; }
+.wp-event { font-size:11px; line-height:1.45; color:var(--text-secondary); padding:5px 7px; border-radius:6px; background:rgba(128,138,160,.07); word-break:break-word; }
+.wp-event.is-error { background:rgba(255,99,99,.1); color:#e06060; }
+.wp-artifact { display:flex; align-items:center; width:100%; border:1px solid var(--border); background:var(--card,#fff); border-radius:7px; padding:7px 9px; cursor:pointer; text-align:left; font-size:11.5px; color:var(--text); }
+.wp-artifact:hover { border-color:var(--accent,#0a84ff); background:rgba(128,138,160,.08); }
+.wp-artifact-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width:1100px){ .work-panel{ display:none !important; } }
+
+/* ===== POLISH v8.5 — notes notepad (Cherry-style) ===== */
+.notes-view { display:flex; flex-direction:column; }
+.notes-view.hidden { display:none; }
+.notes-layout { display:flex; flex:1; min-height:0; }
+.notes-list-pane { width:230px; flex:none; border-right:1px solid var(--border); display:flex; flex-direction:column; }
+.notes-list-head { display:flex; align-items:center; justify-content:space-between; padding:14px 12px; font-weight:600; font-size:13px; border-bottom:1px solid var(--border); }
+.notes-list-head .secondary-btn { padding:4px 8px; font-size:11px; }
+.notes-list { flex:1; overflow:auto; padding:6px; }
+.notes-list-item { display:flex; flex-direction:column; gap:3px; width:100%; border:0; background:none; text-align:left; padding:9px 10px; border-radius:8px; cursor:pointer; color:var(--text); font-size:12.5px; }
+.notes-list-item:hover { background:rgba(128,138,160,.08); }
+.notes-list-item.active { background:rgba(59,130,246,.14); }
+.notes-list-item small { color:var(--text-tertiary); font-size:10.5px; }
+.notes-editor-pane { flex:1; min-width:0; display:flex; flex-direction:column; }
+.notes-toolbar { display:flex; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--border); }
+.notes-toolbar .note-title-input { flex:1; font-size:14px; font-weight:600; border:1px solid var(--border); background:var(--bg); color:var(--text); border-radius:8px; padding:7px 10px; }
+.notes-toolbar .secondary-btn { font-size:11.5px; padding:6px 10px; }
+.notes-split { flex:1; display:flex; min-height:0; }
+.note-editor { width:50%; flex:1; border:0; border-right:1px solid var(--border); background:var(--bg); color:var(--text); padding:16px; font-size:13px; line-height:1.7; font-family:ui-monospace,Consolas,monospace; resize:none; outline:none; }
+.note-preview { width:50%; flex:1; overflow:auto; padding:16px; font-size:13px; }
+@media (max-width:900px){ .notes-list-pane{width:150px} .notes-split{flex-direction:column} .note-editor,.note-preview{width:100%} }
+
+/* ===== POLISH v8.6 — knowledge base management ===== */
+.kb-doc-row { display:flex; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--border); }
+.kb-doc-row .kb-doc-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.kb-doc-row .small-btn { font-size:10.5px; padding:3px 7px; }
+.kb-test { margin-top:8px; }
+.kb-matches { margin-top:6px; display:flex; flex-direction:column; gap:4px; }
+.kb-match { font-size:11.5px; color:var(--text-secondary); padding:5px 8px; border-radius:6px; background:rgba(128,138,160,.07); line-height:1.45; word-break:break-word; }
+
+/* ==========================================================================
+   POLISH v9.0 — Cherry Studio shell redesign (fully reversible)
+   三栏式工作台：窄图标栏 + 会话/功能侧栏 + 宽敞对话区。
+   只做视觉覆盖，不改动任何功能、ID 与 i18n 键；整段删除即回到上一版样式。
+   ========================================================================== */
+
+:root {
+  --accent: #3370ff;
+  --accent-hover: #245bdb;
+  --accent-soft: #eaf1ff;
+  --border: #eceef2;
+  --border-strong: #dfe3ea;
+  --hover-bg: #f2f4f8;
+  --selected-bg: #e7efff;
+  --sidebar-bg: #f7f8fa;
+  --shadow-sm: 0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.03);
+  --shadow-md: 0 4px 16px rgba(16,24,40,.08), 0 1px 3px rgba(16,24,40,.04);
+  --shadow-lg: 0 16px 48px rgba(16,24,40,.16), 0 2px 8px rgba(16,24,40,.06);
+}
+:root[data-theme="dark"] {
+  --accent: #5b8cff;
+  --accent-hover: #7aa2ff;
+  --accent-soft: #1d3050;
+  --border: #2e3138;
+  --border-strong: #3b3f47;
+  --hover-bg: #26282e;
+  --selected-bg: #1b3050;
+  --sidebar-bg: #18191c;
+}
+
+/* ---- 1. Icon rail (Cherry's left-most strip) ---- */
+.content { gap: 0; }
+.app-rail {
+  width: 66px; flex: 0 0 66px; height: 100%;
+  background: var(--sidebar-bg); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; align-items: center;
+  padding: 14px 0 12px; gap: 5px; z-index: 6;
+}
+.rail-logo {
+  width: 38px; height: 38px; margin-bottom: 14px; border-radius: 12px;
+  background: linear-gradient(135deg, #3370ff, #8b5cf6);
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 6px 16px rgba(51,112,255,.28); cursor: default;
+}
+.rail-logo svg { width: 22px; height: 22px; stroke: #fff; stroke-width: 1.7; }
+.rail-item, .nav-item.rail-item {
+  width: 46px; min-width: 46px; height: 46px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 12px; background: transparent;
+  color: var(--text-secondary); transition: background .16s, color .16s, transform .16s;
+}
+.rail-item span { display: none !important; }
+.rail-item .nav-icon { width: 21px; height: 21px; }
+.rail-item:hover { background: var(--hover-bg); color: var(--text); box-shadow: none !important; }
+.rail-item:active { transform: scale(.94); }
+.rail-item.active, .nav-item.rail-item.active {
+  background: var(--accent-soft); color: var(--accent); font-weight: 600;
+  box-shadow: none !important;
+}
+.rail-spacer { flex: 1; }
+.rail-settings { color: var(--text-tertiary); }
+
+/* Rail replaces the library sidebar while chatting. */
+body[data-view="chat"] .content > .sidebar { display: none !important; }
+
+/* ---- 2. Functional sidebar: softer, rounded, no hard left bar ---- */
+.sidebar { width: 226px; padding: 16px 10px 10px; }
+.sidebar .brand { display: none; }
+.sidebar-section { margin-bottom: 18px; }
+.sidebar-label { font-size: 10.5px; letter-spacing: .4px; text-transform: none; }
+.nav-item { border-radius: 9px; padding: 8px 11px; font-size: 12.5px; }
+.nav-item.active { box-shadow: none; }
+.nav-badge { background: rgba(128,138,160,.12); }
+.folder-item, .arch-item { border-radius: 8px; }
+
+/* ---- 3. Chat side panel = Cherry-like session list ---- */
+.chat-side {
+  width: 258px; flex: 0 0 258px;
+  padding: 14px 12px 12px; gap: 7px;
+  border-right: 1px solid var(--border);
+}
+.chat-side-title { font-size: 10.5px; letter-spacing: .3px; text-transform: none; margin-top: 6px; }
+#cs-title-history { order: 1; }
+#chat-sessions { order: 2; }
+.chat-action-row { order: 3; margin-bottom: 8px; }
+.chat-side-heading { order: 10; margin-top: 4px; }
+#chat-model-select { order: 11; }
+#chat-local-models { order: 12; }
+#cs-title-mode { order: 13; }
+#chat-mode { order: 14; }
+#cs-title-params { order: 15; }
+.chat-param { order: 16; }
+.chat-check-row { order: 17; }
+#model-check-report { order: 18; }
+#chat-vram { order: 19; }
+#chat-cuda-hint { order: 20; }
+.chat-web-row { order: 21; }
+#chat-status { order: 22; }
+#chat-external { order: 23; }
+#chat-sessions { max-height: 42vh; overflow-y: auto; }
+.chat-session { border-radius: 9px; transition: background .14s; }
+.chat-session:hover { background: var(--hover-bg); }
+.chat-session.active { background: var(--selected-bg); }
+.chat-session-title { padding: 8px 10px; font-size: 12.5px; border-radius: 9px; }
+.chat-session.active .chat-session-title { color: var(--accent); font-weight: 600; }
+.chat-session-del { border-radius: 7px; }
+.chat-action-row > * { flex: 1; }
+
+/* ---- 4. Chat canvas ---- */
+.chat-main { background: var(--bg); }
+.chat-messages { padding: 26px clamp(24px, 5vw, 64px); gap: 18px; }
+.chat-msg { max-width: 820px; gap: 12px; }
+.chat-avatar { width: 30px; height: 30px; box-shadow: var(--shadow-sm); }
+.chat-msg:not(.user) .chat-avatar { background: linear-gradient(135deg,#3370ff,#8b5cf6); color: #fff; }
+.chat-msg.user .chat-bubble {
+  background: var(--accent-soft); border: 1px solid rgba(51,112,255,.12);
+  border-radius: 16px 16px 5px 16px; box-shadow: none;
+}
+.chat-msg:not(.user) .chat-bubble {
+  background: transparent; border: 0; box-shadow: none;
+  border-radius: 10px; padding: 2px 0;
+}
+.chat-msg:not(.user) .chat-bubble.chat-md { padding: 2px 0; }
+
+/* ---- 5. Welcome / quick start ---- */
+.chat-welcome { max-width: 640px; }
+.chat-welcome-icon {
+  width: 60px; height: 60px; border-radius: 18px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 28px; margin: 0 auto 18px;
+  background: linear-gradient(135deg, #3370ff, #8b5cf6); color: #fff;
+  box-shadow: 0 10px 28px rgba(51,112,255,.26);
+}
+.chat-welcome h2 { font-size: 24px; font-weight: 650; letter-spacing: -.4px; }
+.chat-welcome p { font-size: 13px; max-width: 500px; margin: 0 auto; }
+.chat-welcome-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 28px; }
+.welcome-card {
+  flex-direction: column; align-items: flex-start; gap: 9px;
+  padding: 14px; border-radius: 13px; box-shadow: var(--shadow-sm);
+}
+.welcome-card-icon { width: 32px; height: 32px; border-radius: 9px; }
+.welcome-card-text strong { font-size: 12.5px; }
+.welcome-card-text small { white-space: normal; }
+.chat-welcome-foot { margin-top: 22px; }
+
+/* ---- 6. Composer as a floating card ---- */
+.chat-composer {
+  display: block; border-top: 1px solid var(--border);
+  padding: 10px clamp(24px, 5vw, 64px) 18px;
+}
+.composer-card {
+  max-width: 820px; margin: 0 auto; padding: 10px 12px 11px;
+  border: 1px solid var(--border-strong); border-radius: 16px;
+  background: var(--bg); box-shadow: var(--shadow-md);
+  transition: border-color .16s, box-shadow .16s;
+}
+.composer-card:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-md);
+}
+.composer-card .chat-composer-toolbar { padding: 0 2px 6px; gap: 7px; }
+.composer-card .chat-attach-btn { border-radius: 7px; padding: 3px 7px; font-size: 11px; }
+.composer-card .chat-attach-hint { margin-left: auto; font-size: 10.5px; }
+.composer-card #chat-input {
+  border: 0; border-radius: 10px; box-shadow: none !important;
+  background: transparent; padding: 4px 3px; font-size: 13px;
+}
+.composer-card .chat-composer-actions { align-items: center; padding: 4px 2px 0; }
+.composer-hint { margin-right: auto; font-size: 10.5px; color: var(--text-tertiary); }
+.composer-card .primary-btn, .composer-card .secondary-btn {
+  border-radius: 9px; min-width: 72px; font-weight: 600;
+}
+.composer-card #btn-chat-send {
+  background: linear-gradient(135deg, #3370ff, #5b8cff); color: #fff; border: 0;
+  box-shadow: 0 3px 10px rgba(51,112,255,.24);
+}
+
+/* ---- 7. Work panel ---- */
+.work-panel { width: 250px; background: var(--sidebar-bg); }
+.wp-head { font-size: 12px; }
+.wp-event, .wp-artifact, .kb-match, .kb-doc-row { border-radius: 8px; }
+
+/* ---- 8. Narrow-window behaviour ---- */
+@media (max-width: 1180px) {
+  .chat-side { width: 228px; flex-basis: 228px; }
+  .chat-messages, .chat-composer { padding-left: 20px; padding-right: 20px; }
+}
+@media (max-width: 900px) {
+  .app-rail { width: 56px; flex-basis: 56px; }
+  .chat-side { width: 190px; flex-basis: 190px; }
+  .chat-welcome-cards { grid-template-columns: repeat(2, 1fr); }
+  .composer-hint, .chat-attach-hint { display: none; }
+}
+
+/* v9.0a — rail owns navigation; drop the duplicated nav group in the sidebar. */
+.sidebar > .sidebar-section:has(.nav-item) { display: none; }
+
+/* v9.0b — the model-library sidebar is only relevant to library/download views. */
+body[data-view="tools"] .content > .sidebar,
+body[data-view="notes"] .content > .sidebar { display: none !important; }
+
+/* ==========================================================================
+   POLISH v10.0 — AI toolbox (tasks first, software catalogue demoted)
+   Reversible visual layer. All original IDs and event hooks stay intact.
+   ========================================================================== */
+
+.tools-wrap { display: flex; flex-direction: column; }
+.ai-toolbox { display: flex; flex-direction: column; gap: 22px; }
+.ai-tool-group { display: flex; flex-direction: column; }
+.ai-tool-group-head { display: flex; align-items: baseline; gap: 10px; margin: 2px 0 12px; }
+.ai-tool-group-title {
+  font-size: 13px; font-weight: 650; color: var(--text);
+  display: inline-flex; align-items: center; gap: 8px;
+}
+.ai-tool-group-title::before {
+  content: ''; width: 3px; height: 14px; border-radius: 2px; background: var(--accent);
+}
+.ai-tool-group-hint { font-size: 11px; color: var(--text-tertiary); }
+.ai-tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(212px, 1fr)); gap: 10px; }
+
+button.ai-tool {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  min-height: 128px; padding: 14px; text-align: left;
+  border: 1px solid var(--border); border-radius: 14px;
+  background: var(--bg); color: var(--text); box-shadow: var(--shadow-sm);
+  cursor: pointer; font-family: inherit;
+  transition: transform .16s, box-shadow .16s, border-color .16s;
+}
+button.ai-tool:hover {
+  transform: translateY(-2px); border-color: var(--accent);
+  box-shadow: var(--shadow-md);
+}
+button.ai-tool:active { transform: translateY(0); }
+.ai-tool-icon {
+  width: 34px; height: 34px; border-radius: 10px;
+  background: var(--accent-soft); color: var(--accent);
+  display: flex; align-items: center; justify-content: center;
+}
+.ai-tool-icon svg { width: 18px; height: 18px; }
+.ai-tool-name { font-size: 13px; font-weight: 650; }
+.ai-tool-desc { font-size: 11px; color: var(--text-tertiary); line-height: 1.5; }
+.ai-tool-tag {
+  margin-top: auto; font-size: 10px; color: var(--accent);
+  background: var(--accent-soft); padding: 2px 8px; border-radius: 10px;
+}
+
+/* Software catalogue is a utility, not an AI capability — push it to the end. */
+#tool-software { order: 99; }
+#tool-docs { order: 50; }
+#tool-pc { order: 60; }
+#tool-web { order: 61; }
+#tool-software .tool-card-head h2 { color: var(--text-secondary); font-size: 14px; }
+#tool-software .tool-card-head p { color: var(--text-tertiary); }
+#tool-software .software-grid { opacity: .88; }
