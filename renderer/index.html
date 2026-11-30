@@ -8,6 +8,41 @@
 </head>
 <body>
   <main class="content">
+    <!-- Cherry-style icon rail (POLISH v9) -->
+    <nav class="app-rail" aria-label="主导航">
+      <div class="rail-logo" title="ModelLodge">
+        <svg viewBox="0 0 32 32"><path d="M16 3 5 9v14l11 6 11-6V9L16 3z"/><path d="m5 9 11 6 11-6M16 15v14"/></svg>
+      </div>
+      <button class="nav-item rail-item" data-view="all" title="模型库">
+        <svg viewBox="0 0 24 24" class="nav-icon"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>模型库</span>
+      </button>
+      <button class="nav-item rail-item" data-view="recent" title="最近添加">
+        <svg viewBox="0 0 24 24" class="nav-icon"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>最近添加</span>
+      </button>
+      <button class="nav-item rail-item" data-view="download" title="下载模型">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>下载模型</span>
+      </button>
+      <button class="nav-item rail-item" data-view="chat" title="AI 对话">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 2.5V18A7.5 7.5 0 0 1 10 4h2.5a7.5 7.5 0 0 1 7.5 7.5z"/></svg>
+        <span>AI 对话</span>
+      </button>
+      <button class="nav-item rail-item" data-view="tools" title="工作工具箱">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-3 3-3-3 3-3z"/></svg>
+        <span>工作工具箱</span>
+      </button>
+      <button class="nav-item rail-item" data-view="notes" title="笔记">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M6 3h11l4 4v14H6z"/><path d="M17 3v5h5M9 12h8M9 16h6"/></svg>
+        <span>笔记</span>
+      </button>
+      <div class="rail-spacer"></div>
+      <button id="rail-settings" class="rail-item rail-settings" title="设置">
+        <svg viewBox="0 0 24 24" class="nav-icon"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5v.2h-4v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3v-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3h4v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg>
+      </button>
+    </nav>
+
     <!-- Sidebar -->
     <aside class="sidebar">
       <div class="brand">
@@ -41,6 +76,10 @@
         <button class="nav-item" data-view="tools">
           <svg viewBox="0 0 24 24" class="nav-icon"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-3 3-3-3 3-3z"/></svg>
           <span data-i18n="nav.tools">工作工具箱</span>
+        </button>
+        <button class="nav-item" data-view="notes">
+          <svg viewBox="0 0 24 24" class="nav-icon"><path d="M5 3h11l4 4v14H5z"/><path d="M15 3v5h5M8 12h8M8 16h6"/></svg>
+          <span data-i18n="nav.notes">笔记</span>
         </button>
       </div>
 
@@ -233,7 +272,7 @@
             </div>
             <select id="chat-model-select" class="detail-input"></select>
             <div id="chat-local-models"></div>
-            <div class="chat-side-title" data-i18n="chat.workMode">工作模式</div>
+            <div id="cs-title-mode" class="chat-side-title" data-i18n="chat.workMode">工作模式</div>
             <select id="chat-mode" class="detail-input chat-mode-select">
               <option value="general" data-i18n="mode.general">通用问答</option>
               <option value="summary" data-i18n="mode.summary">总结提炼</option>
@@ -241,8 +280,11 @@
               <option value="translate" data-i18n="mode.translate">翻译</option>
               <option value="code" data-i18n="mode.code">代码审查</option>
               <option value="data" data-i18n="mode.data">数据解读</option>
+              <option value="meeting" data-i18n="mode.meeting">会议纪要</option>
+              <option value="email" data-i18n="mode.email">写邮件</option>
+              <option value="weekly" data-i18n="mode.weekly">写周报</option>
             </select>
-            <div class="chat-side-title" data-i18n="chat.params">参数</div>
+            <div id="cs-title-params" class="chat-side-title" data-i18n="chat.params">参数</div>
             <label class="chat-param"><span data-i18n="chat.temp">温度</span><input id="chat-temp" type="range" min="0" max="2" step="0.1" value="0.7" /><span id="chat-temp-val" class="chat-param-val">0.7</span></label>
             <label class="chat-param"><span data-i18n="chat.ctx">上下文</span>
               <select id="chat-ctx">
@@ -288,11 +330,19 @@
               <span data-i18n="chat.web">联网搜索</span>
               <span class="chat-web-badge" data-i18n="chat.webBadge">实时</span>
             </label>
-            <div class="chat-side-title" data-i18n="chat.history">历史会话</div>
+            <div id="cs-title-history" class="chat-side-title" data-i18n="chat.history">历史会话</div>
             <div id="chat-sessions" class="chat-sessions"></div>
             <div class="chat-action-row">
               <button id="btn-chat-new" class="secondary-btn" data-i18n="chat.new">新建对话</button>
-              <button id="btn-chat-export" class="secondary-btn" title="导出当前对话为 Markdown" data-i18n="chat.export">导出</button>
+              <div id="export-wrap" class="export-wrap">
+                <button id="btn-chat-export" class="secondary-btn" title="导出当前对话">导出 ▾</button>
+                <div id="export-menu" class="export-menu hidden">
+                  <button data-format="md">📝 Markdown</button>
+                  <button data-format="docx">📄 Word 文档</button>
+                  <button data-format="xlsx">📊 Excel 表格</button>
+                  <button data-format="pdf">📕 PDF 文档</button>
+                </div>
+              </div>
             </div>
             <div id="chat-status" class="cmd-hint" style="margin-top:8px"></div>
 
@@ -346,6 +396,24 @@
                       <small data-i18n="wc.softwareDesc">官方原版，一键下载</small>
                     </span>
                   </button>
+                  <button class="welcome-card" id="wc-meeting" data-wc-action="meeting">
+                    <span class="welcome-card-icon">
+                      <svg viewBox="0 0 24 24"><path d="M8 3h8a2 2 0 0 1 2 2v16l-6-3-6 3V5a2 2 0 0 1 2-2z"/><path d="M9 9h6M9 13h6"/></svg>
+                    </span>
+                    <span class="welcome-card-text">
+                      <strong data-i18n="wc.meetingTitle">会议纪要</strong>
+                      <small data-i18n="wc.meetingDesc">贴记录，自动出结构化纪要</small>
+                    </span>
+                  </button>
+                  <button class="welcome-card" id="wc-weekly" data-wc-action="weekly">
+                    <span class="welcome-card-icon">
+                      <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+                    </span>
+                    <span class="welcome-card-text">
+                      <strong data-i18n="wc.weeklyTitle">写周报</strong>
+                      <small data-i18n="wc.weeklyDesc">整理工作记录成周报</small>
+                    </span>
+                  </button>
                 </div>
                 <div class="chat-welcome-foot">
                   <span class="ready-dot"></span><span data-i18n="chat.tipEngine">内置引擎已就绪，无需安装任何外部软件</span>
@@ -356,20 +424,43 @@
             </div>
             <div id="chat-context-bar" class="chat-context-bar hidden"></div>
             <div class="chat-composer">
-              <div class="chat-composer-toolbar">
-                <button id="btn-chat-attach" class="chat-attach-btn">
-                  <svg viewBox="0 0 24 24"><path d="M21.4 11.6 12.5 20.5a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8.5-8.5"/></svg>
-                  <span data-i18n="chat.attach">附加文件</span>
-                </button>
-                <span class="chat-attach-hint" data-i18n="chat.attachHint">TXT / MD / CSV / 代码，直接问内容</span>
-              </div>
-              <textarea id="chat-input" rows="2" data-i18n-ph="chat.ph" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-              <div class="chat-composer-actions">
-                <button id="btn-chat-send" class="primary-btn" data-i18n="chat.send">发送</button>
-                <button id="btn-chat-stop" class="secondary-btn hidden" data-i18n="chat.stop">停止</button>
+              <div class="composer-card">
+                <div class="chat-composer-toolbar">
+                  <button id="btn-chat-attach" class="chat-attach-btn">
+                    <svg viewBox="0 0 24 24"><path d="M21.4 11.6 12.5 20.5a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8.5-8.5"/></svg>
+                    <span data-i18n="chat.attach">附加文件</span>
+                  </button>
+                  <button id="btn-chat-image" class="chat-attach-btn" title="附加图片（需视觉模型 + mmproj）">
+                    <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                    <span>附加图片</span>
+                  </button>
+                  <span class="chat-attach-hint" data-i18n="chat.attachHint">TXT / MD / CSV / 代码，直接问内容</span>
+                </div>
+                <textarea id="chat-input" rows="2" data-i18n-ph="chat.ph" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+                <div class="chat-composer-actions">
+                  <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+                  <button id="btn-chat-send" class="primary-btn" data-i18n="chat.send">发送</button>
+                  <button id="btn-chat-stop" class="secondary-btn hidden" data-i18n="chat.stop">停止</button>
+                </div>
               </div>
             </div>
           </div>
+          <aside id="work-panel" class="work-panel hidden">
+            <div class="wp-head">
+              <span>🛠 工作台</span>
+              <button id="wp-toggle" class="wp-collapse" title="收起/展开工作台">›</button>
+            </div>
+            <div id="wp-body" class="wp-body">
+              <div class="wp-section">
+                <div class="wp-section-title">执行过程 <span id="wp-status" class="wp-status"></span></div>
+                <div id="wp-timeline" class="wp-timeline"><div class="wp-empty">工具调用会显示在这里</div></div>
+              </div>
+              <div class="wp-section">
+                <div class="wp-section-title">产物文件 <span id="wp-artifact-count" class="wp-count"></span></div>
+                <div id="wp-artifacts" class="wp-artifacts"><div class="wp-empty">生成的文件会出现在这里</div></div>
+              </div>
+            </div>
+          </aside>
         </div>
       </div>
 
@@ -378,17 +469,20 @@
         <div class="tools-wrap">
           <div class="tools-hero">
             <div>
-              <h1 data-i18n="tools.title">工作工具箱</h1>
-              <p data-i18n="tools.desc">文档解析、电脑操作、软件下载——全部在本机完成</p>
+              <h1 data-i18n="tools.title">AI 工具箱</h1>
+              <p data-i18n="tools.desc">写作、文档、代码、搜索、电脑操作——点一下就带着提示词开干</p>
             </div>
             <span class="tools-local-badge" data-i18n="tools.local">本地运行 · 不上传</span>
           </div>
 
+          <!-- AI tools: each card jumps into chat with the right mode + prompt -->
+          <div id="ai-toolbox" class="ai-toolbox"></div>
+
           <section class="tool-card" id="tool-software">
             <div class="tool-card-head">
               <div>
-                <h2 data-i18n="tools.software">软件下载</h2>
-                <p data-i18n="tools.softwareSub">官方原版直链；链接失效就用「官网」按钮</p>
+                <h2 data-i18n="tools.software">软件下载（辅助 · 非 AI 工具）</h2>
+                <p data-i18n="tools.softwareSub">真正的 AI 能力在上方；这里只是常用软件的下载入口</p>
               </div>
             </div>
             <div class="tool-search-row">
@@ -442,6 +536,31 @@
             </div>
             <div id="tool-search-results" class="tool-search-results"></div>
           </section>
+        </div>
+      </div>
+
+      <!-- Notes view: Markdown notepad interop with chat -->
+      <div id="notes-view" class="view-container notes-view hidden">
+        <div class="notes-layout">
+          <div class="notes-list-pane">
+            <div class="notes-list-head">
+              <span data-i18n="nav.notes">笔记</span>
+              <button id="note-new" class="secondary-btn">+ 新建</button>
+            </div>
+            <div id="notes-list" class="notes-list"></div>
+          </div>
+          <div class="notes-editor-pane">
+            <div class="notes-toolbar">
+              <input id="note-title" class="note-title-input" placeholder="笔记标题" />
+              <button id="note-send-chat" class="secondary-btn" title="把内容发送到对话输入框">→ 发送到对话</button>
+              <button id="note-export" class="secondary-btn" title="导出为 Markdown/Word/PDF">导出 ▾</button>
+              <button id="note-delete" class="secondary-btn" title="删除此笔记">删除</button>
+            </div>
+            <div class="notes-split">
+              <textarea id="note-editor" class="note-editor" placeholder="用 Markdown 写笔记…"></textarea>
+              <div id="note-preview" class="note-preview chat-md"></div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -681,6 +800,105 @@
           <div class="cmd-hint" style="margin-top:6px">手机 / 平板连同一 WiFi，浏览器打开上面的局域网地址，输入令牌即可聊天，推理仍在你电脑上进行。</div>
         </div>
         <div class="detail-section">
+          <div class="detail-label">推理引擎高级参数</div>
+          <div class="cmd-hint">KV 缓存量化可省显存（q8_0 几乎不掉质量）；投机解码用一个小「草稿模型」加速；并行槽位给多人同时调用 API 用。不支持的选项会自动跳过。</div>
+          <div class="api-row"><span class="cmd-hint">KV 缓存精度</span>
+            <select id="eng-kv-type" class="detail-input">
+              <option value="auto">自动（推荐）</option>
+              <option value="f16">f16（原精度）</option>
+              <option value="q8_0">q8_0（省一半显存）</option>
+              <option value="q4_0">q4_0（最省显存）</option>
+            </select>
+          </div>
+          <div class="api-row"><span class="cmd-hint">草稿模型</span>
+            <button id="eng-draft-pick" class="secondary-btn small-btn">选择 GGUF</button>
+            <button id="eng-draft-clear" class="secondary-btn small-btn">清除</button>
+          </div>
+          <div id="eng-draft-name" class="cmd-hint" style="margin-top:4px">未设置</div>
+          <div class="api-row"><span class="cmd-hint">视觉投影 (mmproj)</span>
+            <button id="eng-mmproj-pick" class="secondary-btn small-btn">选择 GGUF</button>
+            <button id="eng-mmproj-clear" class="secondary-btn small-btn">清除</button>
+          </div>
+          <div id="eng-mmproj-name" class="cmd-hint" style="margin-top:4px">未设置</div>
+          <div class="cmd-hint">选择视觉模型配套的 mmproj 文件后，可在对话里附加图片（需视觉模型支持）。</div>
+          <div class="api-row"><span class="cmd-hint">并行槽位</span><input id="eng-parallel" type="number" min="1" max="16" class="detail-input api-port" value="1" /></div>
+          <div class="api-row"><label class="cmd-hint"><input type="checkbox" id="eng-flash-attn" /> Flash Attention（快，部分卡支持）</label></div>
+          <div class="api-row"><span class="cmd-hint">CPU 线程数</span><input id="eng-threads" type="number" min="0" max="64" class="detail-input api-port" value="0" /><span class="cmd-hint">0 = 自动</span></div>
+          <div id="eng-capabilities" class="cmd-hint" style="margin-top:4px">引擎能力检测中...</div>
+          <button id="eng-save" class="primary-btn small-btn" style="margin-top:8px">保存引擎参数</button>
+          <div id="eng-result" class="cmd-hint" style="margin-top:6px"></div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">云端 / 其它服务商</div>
+          <div class="cmd-hint">填入任何 OpenAI 兼容端点（OpenAI、DeepSeek、通义、本地 Ollama 等）。密钥只在本地加密保存，程序不会替你注册账号。在对话页顶部切换服务商即可使用。</div>
+          <div id="provider-list" class="settings-gpus"></div>
+          <div class="api-row"><span class="cmd-hint">名称</span><input id="prov-name" class="detail-input" placeholder="如 DeepSeek" /></div>
+          <div class="api-row"><span class="cmd-hint">Base URL</span><input id="prov-url" class="detail-input" placeholder="https://api.deepseek.com/v1" /></div>
+          <div class="api-row"><span class="cmd-hint">模型名</span><input id="prov-model" class="detail-input" placeholder="deepseek-chat" /></div>
+          <div class="api-row"><span class="cmd-hint">API Key</span><input id="prov-key" type="password" class="detail-input" placeholder="留空表示不修改已保存的密钥" /></div>
+          <div class="api-row api-btn-row">
+            <button id="prov-add" class="primary-btn small-btn">添加 / 更新</button>
+            <button id="prov-test" class="secondary-btn small-btn">测试连接</button>
+          </div>
+          <div id="prov-result" class="cmd-hint" style="margin-top:6px"></div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">本地知识库（文档问答增强）</div>
+          <div class="cmd-hint">把文档加入知识库，聊天时自动检索相关片段喂给模型，不必每次手动附加。检索完全在本机进行。</div>
+          <div id="kb-stats" class="cmd-hint">统计加载中...</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="kb-add" class="secondary-btn">添加文档</button>
+            <button id="kb-clear" class="secondary-btn">清空知识库</button>
+          </div>
+          <div id="kb-result" class="cmd-hint" style="margin-top:6px"></div>
+          <div class="kb-test">
+            <div style="display:flex;gap:6px;margin-top:10px">
+              <input id="kb-query" class="detail-input" placeholder="输入问题，测试检索效果" style="flex:1" />
+              <button id="kb-test-btn" class="secondary-btn">检索测试</button>
+            </div>
+            <div id="kb-test-result" class="kb-matches"></div>
+          </div>
+          <div class="kb-docs" id="kb-docs" style="margin-top:10px"></div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">版本与更新</div>
+          <div class="cmd-hint">默认仅启动时轻声检查一次 GitHub 新版本，只提示、不自动下载、不强制。离线时静默跳过。</div>
+          <div id="update-status" class="cmd-hint" style="margin-top:8px">检测中...</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="update-check-btn" class="secondary-btn">检查更新</button>
+            <button id="update-open-btn" class="secondary-btn">打开 Release 页</button>
+          </div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">反馈与支持</div>
+          <div class="cmd-hint">遇到问题先「导出诊断包」（只含日志和非敏感配置，不含 Token），再带上去 GitHub 提 Issue，回复会快很多。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="feedback-issue-btn" class="secondary-btn">提交 Issue（GitHub）</button>
+            <button id="feedback-guide-btn" class="secondary-btn">使用指南</button>
+            <button id="feedback-diagnostics-btn" class="secondary-btn">导出诊断包</button>
+          </div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">崩溃报告</div>
+          <div class="cmd-hint">程序异常会自动在本机生成脱敏报告（不含对话、模型名、路径、Token）。你可以随时查看，决定要不要发给作者——发送会打开一个填好内容的 GitHub Issue，由你检查后自己提交，绝不自动上传。</div>
+          <div id="crash-status" class="cmd-hint" style="margin-top:8px">加载中...</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="crash-send-btn" class="primary-btn small-btn">发送崩溃报告（打开 Issue）</button>
+            <button id="crash-clear-btn" class="secondary-btn">清空本地报告</button>
+          </div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-label">匿名失败统计（可选，默认关闭）</div>
+          <div class="cmd-hint">为了隐私，默认完全关闭。开启后只在本机记录「哪一步失败过、几次」——固定步骤名和数字，不含路径、模型名、问题内容、硬件信息，也不会自动上传。你可以随时导出 JSON 自己发给作者，或清空。</div>
+          <div class="api-row"><label class="cmd-hint"><input type="checkbox" id="telemetry-enabled" /> 开启匿名失败计数</label></div>
+          <div id="telemetry-status" class="cmd-hint" style="margin-top:6px"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            <button id="telemetry-save-btn" class="primary-btn small-btn">保存开关</button>
+            <button id="telemetry-export-btn" class="secondary-btn">导出统计 JSON</button>
+            <button id="telemetry-clear-btn" class="secondary-btn">清空计数</button>
+          </div>
+        </div>
+        <div class="detail-section">
           <div class="detail-label">数据管理</div>
           <button id="settings-reset-notes" class="secondary-btn">清空所有标签和备注</button>
           <div class="cmd-hint">仅清空标签备注，不会删除模型文件。</div>
@@ -707,6 +925,51 @@
     </div>
   </div>
 
+  <!-- First-run onboarding (three steps) -->
+  <div id="onboarding-modal" class="modal hidden">
+    <div class="modal-box" style="width:560px">
+      <div class="modal-header">
+        <h2>欢迎使用 ModelLodge</h2>
+        <button id="onboarding-skip" class="drawer-close" title="跳过">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="onboarding-steps">
+          <span class="onboarding-dot active" data-step="1"></span>
+          <span class="onboarding-dot" data-step="2"></span>
+          <span class="onboarding-dot" data-step="3"></span>
+        </div>
+        <div id="onboarding-step-1" class="onboarding-step">
+          <h3>第 1 步 / 共 3 步：添加模型文件夹</h3>
+          <p class="cmd-hint">ModelLodge 本身不含模型。先告诉我你的 GGUF 模型放在哪，或者去「下载」页挑一个。</p>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+            <button id="onboarding-add-folder" class="primary-btn small-btn">选择模型文件夹</button>
+            <button id="onboarding-go-download" class="secondary-btn small-btn">去下载页逛逛</button>
+          </div>
+          <div id="onboarding-folder-result" class="cmd-hint" style="margin-top:8px"></div>
+        </div>
+        <div id="onboarding-step-2" class="onboarding-step hidden">
+          <h3>第 2 步 / 共 3 步：选一个推荐小模型（可选）</h3>
+          <p class="cmd-hint">显存 6G 左右推荐 Qwen3 4B Q4_K_M，下载后可直接对话。跳过也没关系，随时能下。</p>
+          <div id="onboarding-curated" class="cmd-hint" style="margin-top:10px">加载推荐中...</div>
+        </div>
+        <div id="onboarding-step-3" class="onboarding-step hidden">
+          <h3>第 3 步 / 共 3 步：CUDA 加速（可选）</h3>
+          <p class="cmd-hint">N 卡用户可下载约 713 MB 的 CUDA 组件包获得显卡加速；不装也能用 Vulkan / CPU 正常跑。</p>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+            <button id="onboarding-cuda-download" class="secondary-btn small-btn">下载 CUDA 组件包</button>
+            <button id="onboarding-cuda-settings" class="secondary-btn small-btn">去设置里了解</button>
+          </div>
+          <div id="onboarding-cuda-result" class="cmd-hint" style="margin-top:8px"></div>
+        </div>
+        <div class="onboarding-nav">
+          <button id="onboarding-prev" class="secondary-btn small-btn">上一步</button>
+          <button id="onboarding-next" class="primary-btn small-btn">下一步</button>
+          <button id="onboarding-done" class="primary-btn small-btn hidden">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast -->
   <div id="toast" class="toast"></div>
   <div id="file-progress" class="file-progress hidden">
@@ -716,6 +979,7 @@
   </div>
 
   <script src="i18n.js"></script>
+  <script src="markdown.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
