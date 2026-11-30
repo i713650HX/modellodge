@@ -35,8 +35,52 @@ async function parseDocx(filePath) {
   return result.value || '';
 }
 
+// Decode a text buffer using BOM first, then a UTF-8 validity check with a
+// GB18030 fallback. Chinese Excel saves CSV/TSV as ANSI (GBK) or UTF-16LE by
+// default; reading those as utf8 used to turn every character into U+FFFD.
+function decodeTextBuffer(buf) {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.slice(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    // Node has no utf16be decoder: swap every byte pair, then decode as LE.
+    const swapped = Buffer.from(buf.slice(2));
+    for (let i = 0; i + 1 < swapped.length; i += 2) {
+      const t = swapped[i]; swapped[i] = swapped[i + 1]; swapped[i + 1] = t;
+    }
+    return swapped.toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.slice(3).toString('utf8');
+  }
+  // Detect INVALID UTF-8 at the byte level, never by counting U+FFFD in the
+  // decoded string: U+FFFD is itself a legal UTF-8 sequence (EF BF BD) and a
+  // legitimate document may contain it. The old heuristic rewrote those to
+  // "锟斤拷" whenever they exceeded 1%, corrupting valid UTF-8 files.
+  let invalidUtf8 = false;
+  if (typeof TextDecoder === 'function') {
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch (_) { invalidUtf8 = true; }
+  } else {
+    // Older Node without fatal TextDecoder: only fall back if no legal U+FFFD
+    // sequence exists but replacement chars still appeared after decoding.
+    const hasLegalReplacement = buf.includes(Buffer.from([0xef, 0xbf, 0xbd]));
+    const asUtf8 = buf.toString('utf8');
+    let bad = 0;
+    for (let i = 0; i < asUtf8.length; i++) if (asUtf8.charCodeAt(i) === 0xfffd) bad++;
+    invalidUtf8 = !hasLegalReplacement && asUtf8.length && bad / asUtf8.length > 0.01;
+  }
+  if (invalidUtf8) {
+    try { return require('iconv-lite').decode(buf, 'gb18030'); } catch (_) { /* keep utf8 */ }
+  }
+  return buf.toString('utf8');
+}
+
 function parseSpreadsheet(filePath, ext) {
-  if (ext === '.csv' || ext === '.tsv') return fs.readFileSync(filePath, 'utf8');
+  if (ext === '.csv' || ext === '.tsv') {
+    return decodeTextBuffer(fs.readFileSync(filePath));
+  }
   const XLSX = require('xlsx');
   const wb = XLSX.readFile(filePath, { cellDates: false });
   const parts = [];
@@ -63,7 +107,10 @@ function parsePptx(filePath) {
   slides.forEach((entry, i) => {
     const xml = entry.getData().toString('utf8');
     // DrawingML stores every visible text run inside <a:t>.
-    const texts = Array.from(xml.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)).map((m) => decodeXml(m[1]));
+    // PowerPoint / Google Slides emit <a:t xml:space="preserve"> for text with
+    // leading/trailing spaces. A literal <a:t> matcher returned zero runs for
+    // those files, making PPTX look like a scanned image with no text.
+    const texts = Array.from(xml.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)).map((m) => decodeXml(m[1]));
     if (texts.length) parts.push('【幻灯片 ' + (i + 1) + '】\n' + texts.join('\n'));
   });
   return parts.join('\n\n');
@@ -89,9 +136,7 @@ async function parseDocument(filePath) {
     } else if (ext === '.pptx') {
       text = parsePptx(filePath);
     } else if (TEXT_EXTS.has(ext.slice(1))) {
-      let buf = fs.readFileSync(filePath);
-      if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) buf = buf.slice(3);
-      text = buf.toString('utf8');
+      text = decodeTextBuffer(fs.readFileSync(filePath));
     } else {
       return { ok: false, error: '暂不支持 ' + (ext || '无扩展名') + '，请另存为 PDF / Word / Excel / PPT / 文本' };
     }
