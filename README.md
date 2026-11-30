@@ -91,7 +91,7 @@ Get-FileHash "ModelLodge-Setup-2.5.4.exe" -Algorithm SHA256
 
 | 文件 | 大小（字节） | SHA256（预期值） |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.5.4.exe` | 98,230,970 | `2f94a722373f760bfcb87c4f98968591a58f9a0b275b2437967bc1e13c6e7815` |
+| `ModelLodge-Setup-2.5.4.exe` | 98,233,476 | `94c732ecf464e4b37ef138a44fdbd5096fcba4eed14782efef2a9809bf6deb06` |
 | `ModelLodge-CUDA12-Component.zip`（可选） | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
 
 两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.5.4)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
