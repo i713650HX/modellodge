@@ -1,5 +1,21 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Every on* subscription replaces the previous handler for that channel.
+// Previously each click stacked another listener, so progress events fired N
+// times after N clicks and the old closures were never released.
+const subscriptions = new Map();
+function listen(channel, callback) {
+  const prev = subscriptions.get(channel);
+  if (prev) ipcRenderer.removeListener(channel, prev);
+  const handler = (event, data) => { try { callback(data); } catch (_) {} };
+  subscriptions.set(channel, handler);
+  ipcRenderer.on(channel, handler);
+  return () => {
+    if (subscriptions.get(channel) === handler) subscriptions.delete(channel);
+    ipcRenderer.removeListener(channel, handler);
+  };
+}
+
 contextBridge.exposeInMainWorld('api', {
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   scanModels: (dirs) => ipcRenderer.invoke('scan-models', dirs),
@@ -12,6 +28,9 @@ contextBridge.exposeInMainWorld('api', {
   saveFolders: (folders) => ipcRenderer.invoke('save-folders', folders),
   loadNotes: () => ipcRenderer.invoke('load-notes'),
   saveNote: (filePath, note) => ipcRenderer.invoke('save-note', filePath, note),
+  worknoteList: () => ipcRenderer.invoke('worknote-list'),
+  worknoteSave: (note) => ipcRenderer.invoke('worknote-save', note),
+  worknoteDelete: (id) => ipcRenderer.invoke('worknote-delete', id),
   exportCsv: (rows) => ipcRenderer.invoke('export-csv', rows),
   getAppInfo: () => ipcRenderer.invoke('get-app-info'),
   getGpus: () => ipcRenderer.invoke('get-gpus'),
@@ -37,7 +56,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // model downloader
   hfSearch: (q, source, typeFilter) => ipcRenderer.invoke('hf-search', q, source, typeFilter),
-  hfFiles: (repo, source) => ipcRenderer.invoke('hf-files', repo, source),
+  hfFiles: (repo, source, revision) => ipcRenderer.invoke('hf-files', repo, source, revision),
   modelDetail: (repo, source, revision) => ipcRenderer.invoke('model-detail', repo, source, revision),
   modelReadme: (repo, source, revision) => ipcRenderer.invoke('model-readme', repo, source, revision),
   modelOptions: (repo, source, revision) => ipcRenderer.invoke('model-options', repo, source, revision),
@@ -55,7 +74,7 @@ contextBridge.exposeInMainWorld('api', {
   importDroppedPaths: (paths, folders) => ipcRenderer.invoke('import-dropped-paths', paths, folders),
   renameModelFile: (oldPath, newName) => ipcRenderer.invoke('rename-model-file', oldPath, newName),
   moveModelFiles: (paths, targetDir) => ipcRenderer.invoke('move-model-files', paths, targetDir),
-  onDownloadProgress: (callback) => ipcRenderer.on('download-progress', (e, data) => callback(data)),
+  onDownloadProgress: (callback) => listen('download-progress', callback),
 
   // AI chat (local inference backends: Ollama / llama.cpp / LM Studio)
   chatDetect: () => ipcRenderer.invoke('chat-detect'),
@@ -75,10 +94,13 @@ contextBridge.exposeInMainWorld('api', {
   readContextFiles: (paths) => ipcRenderer.invoke('read-context-files', paths),
   loadChatSessions: () => ipcRenderer.invoke('load-chat-sessions'),
   saveChatSessions: (payload) => ipcRenderer.invoke('save-chat-sessions', payload),
-  exportChatMd: (content, suggestedName) => ipcRenderer.invoke('export-chat-md', content, suggestedName),
+  // Synchronous, best-effort flush on window unload (debounced writes die with
+  // the page when the user closes within 600-700ms).
+  flushState: (payload) => ipcRenderer.sendSync('flush-state', payload),
+  exportChatMd: (content, suggestedName, format) => ipcRenderer.invoke('export-chat-md', content, suggestedName, format),
   assistantAction: (key, param, opts) => ipcRenderer.invoke('assistant-action', key, param, opts),
   softwareList: (query) => ipcRenderer.invoke('software-list', query),
-  onSoftwareDownloadDone: (callback) => ipcRenderer.on('software-download-done', (e, data) => callback(data)),
+  onSoftwareDownloadDone: (callback) => listen('software-download-done', callback),
 
   // Built-in inference engine (llama.cpp shipped with the app)
   engineDetect: () => ipcRenderer.invoke('engine-detect'),
@@ -86,9 +108,24 @@ contextBridge.exposeInMainWorld('api', {
   engineStop: () => ipcRenderer.invoke('engine-stop'),
   engineChat: (messages, opts) => ipcRenderer.invoke('engine-chat', messages, opts),
   engineAbort: (reqId) => ipcRenderer.invoke('engine-abort', reqId),
-  onChatDelta: (callback) => ipcRenderer.on('chat-delta', (e, data) => callback(data)),
-  onChatReasoning: (callback) => ipcRenderer.on('chat-reasoning', (e, data) => callback(data)),
+  onEngineCrashed: (callback) => listen('engine-crashed', callback),
+  onChatDelta: (callback) => listen('chat-delta', callback),
+  onChatReasoning: (callback) => listen('chat-reasoning', callback),
   engineSuggest: (bytes, vramMB, freeMB) => ipcRenderer.invoke('engine-suggest', bytes, vramMB, freeMB),
+  engineCapabilities: () => ipcRenderer.invoke('engine-capabilities'),
+  pickDraftModel: (kind) => ipcRenderer.invoke('pick-draft-model', kind),
+  // Knowledge base (local TF-IDF retrieval)
+  kbStats: () => ipcRenderer.invoke('kb-stats'),
+  kbAddFiles: () => ipcRenderer.invoke('kb-add-files'),
+  kbRemove: (docId) => ipcRenderer.invoke('kb-remove', docId),
+  kbClear: () => ipcRenderer.invoke('kb-clear'),
+  kbRetrieve: (question, topK) => ipcRenderer.invoke('kb-retrieve', question, topK),
+  kbInspect: (docId) => ipcRenderer.invoke('kb-inspect', docId),
+  // Cloud / third-party providers
+  providerTest: (cfg) => ipcRenderer.invoke('provider-test', cfg),
+  providerChat: (id, messages, opts) => ipcRenderer.invoke('provider-chat', id, messages, opts),
+  pickChatImages: () => ipcRenderer.invoke('pick-chat-images'),
+  curatedModels: (tag, vramGB) => ipcRenderer.invoke('curated-models', tag, vramGB),
   vramUsage: () => ipcRenderer.invoke('vram-usage'),
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),
   cleanOldEngines: () => ipcRenderer.invoke('clean-old-engines'),
@@ -99,17 +136,33 @@ contextBridge.exposeInMainWorld('api', {
   apiServerStatus: () => ipcRenderer.invoke('api-server-status'),
   apiServerConfigure: (cfg) => ipcRenderer.invoke('api-server-configure', cfg),
   apiServerTokenRegenerate: () => ipcRenderer.invoke('api-server-token-regenerate'),
-  modelCheck: (modelPath, opts) => ipcRenderer.invoke('model-check', modelPath, opts),
-  modelCheckCancel: () => ipcRenderer.invoke('model-check-cancel'),
+  modelCheck: (modelPath, opts, runId) => ipcRenderer.invoke('model-check', modelPath, opts, runId),
+  modelCheckCancel: (runId) => ipcRenderer.invoke('model-check-cancel', runId),
   modelProfileGet: (modelPath) => ipcRenderer.invoke('model-profile-get', modelPath),
   modelProfileSave: (modelPath, profile) => ipcRenderer.invoke('model-profile-save', modelPath, profile),
   modelProfileRemove: (modelPath) => ipcRenderer.invoke('model-profile-remove', modelPath),
-  onModelCheckProgress: (callback) => ipcRenderer.on('model-check-progress', (e, data) => callback(data)),
-  onFileProgress: (callback) => ipcRenderer.on('file-progress', (e, data) => callback(data)),
+  onModelCheckProgress: (callback) => listen('model-check-progress', callback),
+  onFileProgress: (callback) => listen('file-progress', callback),
 
-  // menu events from main process
+  // Product layer: update notice + opt-in anonymous telemetry
+  updateCheck: (force) => ipcRenderer.invoke('update-check', force),
+  updateOpenPage: () => ipcRenderer.invoke('update-open-page'),
+  onUpdateAvailable: (callback) => listen('update-available', callback),
+  telemetryStatus: () => ipcRenderer.invoke('telemetry-status'),
+  telemetryConfigure: (cfg) => ipcRenderer.invoke('telemetry-configure', cfg),
+  telemetryClear: () => ipcRenderer.invoke('telemetry-clear'),
+  telemetryExport: () => ipcRenderer.invoke('telemetry-export'),
+
+  // Crash reports: local records + user-consented send via pre-filled Issue
+  crashList: () => ipcRenderer.invoke('crash-list'),
+  crashClear: () => ipcRenderer.invoke('crash-clear'),
+  crashOpenIssue: (ids) => ipcRenderer.invoke('crash-open-issue', ids),
+  onCrashFound: (callback) => listen('crash-found', callback),
+
+  // menu events from main process — use the same dedup wrapper as other
+  // listeners so a re-init can't stack callbacks (double dialogs, etc.).
   onMenu: (callback) => {
     const events = ['menu-add-folder', 'menu-download', 'menu-refresh', 'menu-export', 'menu-settings', 'menu-about', 'menu-licenses', 'menu-guide'];
-    events.forEach((evt) => ipcRenderer.on(evt, () => callback(evt)));
+    events.forEach((evt) => listen(evt, () => callback(evt)));
   },
 });
