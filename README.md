@@ -1,6 +1,10 @@
 # ModelLodge
 
+[![Version](https://img.shields.io/badge/version-2.5.4-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.5.4) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+
 **本地大模型管理器 / Local LLM Model Manager（Windows）——下载、管理、运行 GGUF 模型，并一键变成 OpenAI 兼容 API 后端。**
+
+<p align="center"><img src="docs/demo.gif" width="860" alt="ModelLodge 功能演示"></p>
 
 ModelLodge 是一个本地模型管理器（local model manager），和 LM Studio / Ollama 同类，但更偏"模型管理 + 开箱即用"：从 Hugging Face / ModelScope 搜索下载 GGUF（断点续传、哈希校验、按显存挑量化），在本机按磁盘分组管理模型文件，选中即加载聊天、读文档、联网查资料；装好后打开开关，Cherry Studio / Continue / Cursor 填个地址就能调用你本机显卡上的模型。中文细节、CUDA 档位、显存自适应都调好了，不用配一堆参数。
 
