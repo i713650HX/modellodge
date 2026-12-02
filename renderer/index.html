@@ -140,6 +140,8 @@
           </select>
         </label>
         <button id="btn-fit-only" class="btn-refresh" title="只显示显存能跑的模型 / Only show models that fit" data-i18n="tool.fitOnly">只看适配</button>
+        <button id="btn-inventory" class="btn-refresh" title="磁盘管家：按盘查看、找重复、移入回收站">磁盘管家</button>
+        <button id="btn-benchmark" class="btn-refresh" title="本地跑分榜：历次体检的速度与首字延迟">跑分榜</button>
         <button id="btn-export" class="btn-refresh" title="导出清单 CSV">
           <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
         </button>
@@ -556,7 +558,15 @@
             <div class="notes-toolbar">
               <input id="note-title" class="note-title-input" placeholder="笔记标题" />
               <button id="note-send-chat" class="secondary-btn" title="把内容发送到对话输入框">→ 发送到对话</button>
-              <button id="note-export" class="secondary-btn" title="导出为 Markdown/Word/PDF">导出 ▾</button>
+              <div id="note-export-wrap" class="export-wrap">
+                <button id="note-export" class="secondary-btn" title="导出为 Markdown/Word/Excel/PDF">导出 ▾</button>
+                <div id="note-export-menu" class="export-menu hidden">
+                  <button data-format="md">📝 Markdown</button>
+                  <button data-format="docx">📄 Word 文档</button>
+                  <button data-format="xlsx">📊 Excel 表格</button>
+                  <button data-format="pdf">📕 PDF 文档</button>
+                </div>
+              </div>
               <button id="note-delete" class="secondary-btn" title="删除此笔记">删除</button>
             </div>
             <div class="notes-split">
@@ -619,7 +629,11 @@
           <div id="cmd-ollama" class="cmd-text"></div>
           <button class="cmd-copy" data-cmd="ollama" title="复制">复制</button>
         </div>
-        <div class="cmd-hint">llama.cpp / Ollama 导入命令，按你的实际环境调整参数</div>
+        <div class="cmd-box">
+          <div id="cmd-shared" class="cmd-text"></div>
+          <button id="cmd-path-copy" class="cmd-copy" data-cmd="shared" title="复制本机绝对路径">复制</button>
+        </div>
+        <div class="cmd-hint">llama.cpp / Ollama 命令按实际环境调整。LM Studio 可直接用上面的本机路径「Add model from file」，不复制文件、不重复占盘；Ollama 的 create 会生成自己的 blob，仍会额外占盘。</div>
       </div>
 
       <div class="detail-section">
@@ -925,6 +939,57 @@
       </div>
       <div class="modal-body">
         <div id="guide-content" class="licenses-content">加载中...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local benchmark board (POLISH v13) -->
+  <div id="benchmark-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="benchmark-title">
+    <div class="modal-box bm-box">
+      <div class="modal-header">
+        <h2 id="benchmark-title">本地跑分榜 · 实机体检结果</h2>
+        <button id="benchmark-close" class="drawer-close" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body bm-body">
+        <div id="bm-vram" class="bm-vram">显存占用读取中...</div>
+        <div class="cmd-hint" style="margin:6px 0 10px">数据来自本机历次「模型体检」的真实生成测试，不是理论值。tok/s 越高越好，首字延迟越低越好。给模型跑一次体检后这里会自动出现成绩。</div>
+        <div class="bm-head">
+          <span>模型</span><span>速度</span><span>首字</span><span>档位</span><span>测试时间</span>
+        </div>
+        <div id="bm-list" class="bm-list"></div>
+      </div>
+      <div class="inv-footer">
+        <div class="cmd-hint">排序：<button id="bm-sort-tps" class="secondary-btn small-btn">按速度</button> <button id="bm-sort-ttft" class="secondary-btn small-btn">按首字</button></div>
+        <button id="benchmark-done" class="secondary-btn small-btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local model disk inventory (POLISH v12) -->
+  <div id="inventory-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="inventory-title">
+    <div class="modal-box inv-box">
+      <div class="modal-header">
+        <h2 id="inventory-title">磁盘管家 · 本地模型清单</h2>
+        <button id="inventory-close" class="drawer-close" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body inv-body">
+        <div id="inv-summary" class="inv-summary">统计加载中...</div>
+        <div id="inv-groups" class="inv-groups"></div>
+        <div id="inv-duplicates" class="inv-dup"></div>
+        <div class="inv-head">
+          <span>共用链接（一份权重给多个运行器，不复制文件）</span>
+          <button id="inv-link-manage" class="secondary-btn small-btn">管理链接</button>
+        </div>
+        <div id="inv-links" class="inv-links"></div>
+        <div class="inv-head">
+          <span>模型文件（按体积排序）</span>
+          <button id="inv-refresh" class="secondary-btn small-btn">重新扫描</button>
+        </div>
+        <div id="inv-list" class="inv-list"></div>
+      </div>
+      <div class="inv-footer">
+        <div class="cmd-hint">「共用链接」在同盘创建硬链接、跨盘创建符号链接，不复制权重；「移入回收站」只移文件、可恢复。显存建议是估算，真实能否运行请用模型体检。</div>
+        <button id="inventory-done" class="secondary-btn small-btn">关闭</button>
       </div>
     </div>
   </div>
