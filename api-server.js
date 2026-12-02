@@ -80,16 +80,23 @@ function sendJson(res, code, obj) {
 function authorized(req, url) {
   const want = cfg.token || '';
   if (!want) return false;
+  // Collect EVERY supplied credential and accept any match. The old else-if
+  // chain only ever tested the first one present, so a client sending both
+  // Authorization and x-api-key (or a stray header plus ?token=) was locked
+  // out even with the correct token in one of them.
+  const candidates = [];
   const h = String(req.headers.authorization || '');
-  let got = '';
-  if (/^Bearer\s+/i.test(h)) got = h.replace(/^Bearer\s+/i, '').trim();
-  else if (req.headers['x-api-key']) got = String(req.headers['x-api-key']).trim();
-  else if (url && url.searchParams) got = String(url.searchParams.get('token') || '').trim();
-  if (!got || got.length !== want.length) return false;
-  // Constant-time compare to avoid leaking the token via timing.
-  try {
-    return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
-  } catch (_) { return false; }
+  if (/^Bearer\s+/i.test(h)) candidates.push(h.replace(/^Bearer\s+/i, '').trim());
+  if (req.headers['x-api-key']) candidates.push(String(req.headers['x-api-key']).trim());
+  if (url && url.searchParams) candidates.push(String(url.searchParams.get('token') || '').trim());
+  for (const got of candidates) {
+    if (!got || got.length !== want.length) continue;
+    // Constant-time compare to avoid leaking the token via timing.
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want))) return true;
+    } catch (_) { /* try next candidate */ }
+  }
+  return false;
 }
 
 // CORS is a browser-only restriction: non-browser clients (Cherry Studio,
@@ -304,7 +311,16 @@ async function startServer() {
     // 都不会触发，只有 'close'。缺这一路会让并发 configure() 的 Promise 永久
     // pending（渲染层 await 永远不返回、配置不落盘）。
     srv.once('close', () => finish({ ok: false, error: '服务器已被新配置替换' }));
-    const watchdog = setTimeout(() => finish({ ok: false, error: '启动超时' }), 3000);
+    // Watchdog: a listen() that neither calls back nor errors left
+    // `server` pointing at an unbound socket, so status().running stayed
+    // true and the UI showed "运行中" while every request failed.
+    const watchdog = setTimeout(() => {
+      if (settled) return;
+      if (server === srv) server = null;
+      lastError = '启动超时';
+      try { srv.close(); } catch (_) {}
+      finish({ ok: false, error: '启动超时' });
+    }, 3000);
     srv.listen(port, host, () => {
       clearTimeout(watchdog);
       if (server !== srv) return finish({ ok: false, error: '服务器已被新配置替换' }); // replaced by a newer config
@@ -334,7 +350,14 @@ async function doConfigure(next) {
 
   if (cfg.enabled) {
     const r = await startServer();
-    if (!r.ok) return { ok: false, error: r.error, status: status() };
+    if (!r.ok) {
+      // The service is not running: roll the toggle back so the UI stops
+      // claiming "已开启" and the next launch does not retry a doomed bind.
+      cfg.enabled = false;
+      const st = status();
+      st.error = r.error;
+      return { ok: false, error: r.error, status: st };
+    }
   } else {
     stopServer();
   }
@@ -354,8 +377,24 @@ async function restore(saved) {
   cfg.lan = !!(saved && saved.lan);
   cfg.port = Number(saved && saved.port) || 1234;
   cfg.token = (saved && saved.token) || randomToken();
-  if (cfg.enabled) await startServer();
-  return status();
+  if (cfg.enabled) {
+    const r = await startServer();
+    // Surface a failed bind instead of swallowing it: the caller only logged
+    // thrown errors, so a port conflict at startup was completely silent.
+    if (r && r.ok === false) {
+      logger.error('[api-server] restore failed: ' + (r.error || 'unknown'));
+      // Roll the intent back: the service is NOT running, so the toggle must
+      // not keep showing "已开启" and retry a doomed bind on every launch.
+      cfg.enabled = false;
+      const st = status();
+      st.ok = false;
+      st.error = r.error || st.error || 'API 服务启动失败';
+      return st;
+    }
+  }
+  const st = status();
+  st.ok = true;
+  return st;
 }
 
 module.exports = {
