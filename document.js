@@ -79,21 +79,27 @@ function decodeTextBuffer(buf) {
 
 function parseSpreadsheet(filePath, ext) {
   if (ext === '.csv' || ext === '.tsv') {
-    return decodeTextBuffer(fs.readFileSync(filePath));
+    return { text: decodeTextBuffer(fs.readFileSync(filePath)), rowTruncated: false };
   }
   const XLSX = require('xlsx');
   const wb = XLSX.readFile(filePath, { cellDates: false });
   const parts = [];
+  let rowTruncated = false;
   wb.SheetNames.forEach((name) => {
     const ws = wb.Sheets[name];
     if (!ws) return;
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', blankrows: false });
     parts.push('【工作表：' + name + '】');
-    rows.slice(0, 3000).forEach((row) => {
+    const keep = rows.slice(0, 3000);
+    if (rows.length > 3000) {
+      rowTruncated = true;
+      parts.push('（该表共 ' + rows.length + ' 行，仅附加前 3000 行，其余已省略）');
+    }
+    keep.forEach((row) => {
       parts.push(Array.from(row).map((v) => (v === null || v === undefined ? '' : String(v))).join('\t'));
     });
   });
-  return parts.join('\n');
+  return { text: parts.join('\n'), rowTruncated };
 }
 
 function parsePptx(filePath) {
@@ -127,12 +133,15 @@ async function parseDocument(filePath) {
     if (st.size === 0) return { ok: false, error: '文件是空的' };
 
     let text = '';
+    let rowTruncated = false;
     if (ext === '.pdf') {
       text = await parsePdf(filePath);
     } else if (ext === '.docx') {
       text = await parseDocx(filePath);
     } else if (['.xlsx', '.xls', '.csv', '.tsv'].includes(ext)) {
-      text = parseSpreadsheet(filePath, ext);
+      const sheet = parseSpreadsheet(filePath, ext);
+      text = sheet.text;
+      rowTruncated = !!sheet.rowTruncated;
     } else if (ext === '.pptx') {
       text = parsePptx(filePath);
     } else if (TEXT_EXTS.has(ext.slice(1))) {
@@ -143,9 +152,12 @@ async function parseDocument(filePath) {
 
     text = String(text || '').trim();
     if (!text) return { ok: false, error: '没有从文件里提取到文字（扫描版 PDF 需要先 OCR）' };
-    const truncated = text.length > MAX_DOC_CHARS;
-    if (truncated) text = text.slice(0, MAX_DOC_CHARS);
-    return { ok: true, name, type: ext.slice(1) || 'txt', text, truncated };
+    // truncated must be true for BOTH the char cap and the per-sheet row cap —
+    // otherwise the UI claims "全文已附加" while the tail of a big table is gone.
+    const charTruncated = text.length > MAX_DOC_CHARS;
+    if (charTruncated) text = text.slice(0, MAX_DOC_CHARS);
+    const truncated = charTruncated || rowTruncated;
+    return { ok: true, name, type: ext.slice(1) || 'txt', text, truncated, rowTruncated, charTruncated };
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : String(err) };
   }
