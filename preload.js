@@ -17,6 +17,15 @@ function listen(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('api', {
+  // Synchronous path hints for the compact tool prompt. No IPC round-trip.
+  paths: (() => {
+    const home = process.env.USERPROFILE || '';
+    return {
+      home,
+      desktop: home ? home + '\\Desktop' : '',
+      downloads: home ? home + '\\Downloads' : '',
+    };
+  })(),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   scanModels: (dirs) => ipcRenderer.invoke('scan-models', dirs),
   parseGGUF: (p) => ipcRenderer.invoke('parse-gguf', p),
@@ -39,6 +48,13 @@ contextBridge.exposeInMainWorld('api', {
   getBrands: () => ipcRenderer.invoke('get-brands'),
   checkDiskSpace: (dir, bytes) => ipcRenderer.invoke('check-disk-space', dir, bytes),
   fileSha256: (filePath) => ipcRenderer.invoke('file-sha256', filePath),
+  inventoryBuild: (models, gpus) => ipcRenderer.invoke('inventory-build', models, gpus),
+  inventoryTrash: (filePath) => ipcRenderer.invoke('inventory-trash', filePath),
+  modelLinkCreate: (src, destDir) => ipcRenderer.invoke('model-link-create', src, destDir),
+  modelLinkUndo: (linkPath) => ipcRenderer.invoke('model-link-undo', linkPath),
+  modelLinkList: () => ipcRenderer.invoke('model-link-list'),
+  modelLinkRunners: () => ipcRenderer.invoke('model-link-runners'),
+  modelLinkPickDir: () => ipcRenderer.invoke('model-link-pick-dir'),
   reportActiveDownloads: (count) => ipcRenderer.send('download-active-count', count),
   loadSettings: () => ipcRenderer.invoke('load-settings'),
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
@@ -141,6 +157,7 @@ contextBridge.exposeInMainWorld('api', {
   modelProfileGet: (modelPath) => ipcRenderer.invoke('model-profile-get', modelPath),
   modelProfileSave: (modelPath, profile) => ipcRenderer.invoke('model-profile-save', modelPath, profile),
   modelProfileRemove: (modelPath) => ipcRenderer.invoke('model-profile-remove', modelPath),
+  modelProfileBoard: () => ipcRenderer.invoke('model-profile-board'),
   onModelCheckProgress: (callback) => listen('model-check-progress', callback),
   onFileProgress: (callback) => listen('file-progress', callback),
 
