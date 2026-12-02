@@ -77,6 +77,14 @@ async function runCheck(modelPath, opts, onProgress, runId) {
   const emit = (phase, extra) => {
     if (onProgress) { try { onProgress(Object.assign({ phase }, extra || {})); } catch (_) {} }
   };
+  // Ownership token of the engine THIS check started. stopEngine is scoped
+  // to it: an unconditional stop used to kill a chat engine that had
+  // replaced or adopted the probe engine mid-run. Declared outside try so
+  // finally() can see it.
+  let myRunSeq = null;
+  // `owned` is false when the start was BORROWED (the chat engine was already
+  // running with the same tuning): that engine is not ours to stop.
+  let owned = false;
   try {
     if (!modelPath || !fs.existsSync(modelPath)) {
       report.message = '模型文件不存在';
@@ -103,48 +111,64 @@ async function runCheck(modelPath, opts, onProgress, runId) {
       try {
         r = await engine.startEngine(modelPath, {
           ctx, gpuLayers: want, backendPreference: preference, timeout: 240000,
+          // Let the probe be cancelled while the model is still loading.
+          shouldCancel: isCancelled,
+          // Isolated channel: the check must never reuse, replace or kill the
+          // engine the chat is using.
+          _probe: true,
         });
       } catch (e) {
         r = { ok: false, error: e.message };
       }
+      // Keep the token even for a failed start: the probe may still own a
+      // half-started process that has to be released.
+      if (r && r.runSeq != null) myRunSeq = r.runSeq;
+      // A borrowed engine (the chat's) is NOT ours to stop.
+      owned = !!(r && r.ok && !r.borrowed && r.runSeq != null);
       if (!r || !r.ok) {
         report.tiers.push({ requested: want, ok: false, error: (r && r.error || 'unknown').slice(0, 300) });
         emit('tier-done', { ngl: want, ok: false });
-        engine.stopEngine();
+        if (owned && myRunSeq != null) engine.stopEngine({ onlyRunSeq: myRunSeq });
         continue;
       }
       const actual = { gpuLayers: r.gpuLayers || 0, ctx: r.ctx || ctx, backend: r.backend || preference };
 
-      // Confirm it can actually generate, not just /health.
-      let tps = null, genError = null;
+      // Confirm it can actually generate, not just /health. Measure TTFT
+      // (time to first visible token) via the onDelta callback — this is the
+      // number users actually feel, separate from steady-state tok/s.
+      let tps = null, ttftMs = null, genError = null;
       try {
         const t0 = Date.now();
-        const c = await engine.streamChat(r.port, [{ role: 'user', content: 'Reply with OK only.' }], null, {
+        let firstDeltaAt = 0;
+        const c = await engine.streamChat(r.port, [{ role: 'user', content: 'Reply with OK only.' }], () => {
+          if (!firstDeltaAt) firstDeltaAt = Date.now();
+        }, {
           maxTokens: 16, temperature: 0,
         });
         const ms = Math.max(1, Date.now() - t0);
         if (c && c.ok) {
+          if (firstDeltaAt) ttftMs = Math.max(1, firstDeltaAt - t0);
           const approxTokens = Math.max(1, Math.round(String(c.content || '').length / 4));
           tps = Math.round((approxTokens / ms) * 1000 * 10) / 10;
         } else genError = (c && c.error) || 'generation failed';
       } catch (e) { genError = e.message; }
 
       const tier = {
-        requested: want, ok: !genError, actual, tps,
+        requested: want, ok: !genError, actual, tps, ttftMs,
         degraded: actual.gpuLayers < want ? true : false,
         message: r.message || '',
       };
       report.tiers.push(tier);
-      emit('tier-done', { ngl: want, ok: !genError, actual, tps });
+      emit('tier-done', { ngl: want, ok: !genError, actual, tps, ttftMs });
 
       if (!genError) {
         // Pick the fastest stable tier. Degraded tiers with the same actual
         // config are equivalent; prefer the higher tps.
         if (!report.best || (tps || 0) > (report.best.tps || 0)) {
-          report.best = Object.assign({}, actual, { tps, probedAt: Date.now() });
+          report.best = Object.assign({}, actual, { tps, ttftMs, probedAt: Date.now() });
         }
       }
-      engine.stopEngine();
+      if (owned && myRunSeq != null) engine.stopEngine({ onlyRunSeq: myRunSeq });
 
       const key = actual.gpuLayers + '/' + actual.ctx + '/' + actual.backend;
       if (previousActual === key) repeated++;
@@ -161,12 +185,14 @@ async function runCheck(modelPath, opts, onProgress, runId) {
           ctx: report.best.ctx,
           backendPreference: report.best.backend,
           tps: report.best.tps,
+          ttftMs: report.best.ttftMs,
           bytes,
           autoApplied: true,
         };
         report.message = '最佳配置：' + report.best.gpuLayers + ' 层 / 上下文 ' + report.best.ctx
           + ' / ' + report.best.backend
-          + (report.best.tps ? '（约 ' + report.best.tps + ' tok/s）' : '');
+          + (report.best.ttftMs ? '（首字 ' + report.best.ttftMs + ' ms' : '（')
+          + (report.best.tps ? ' · 约 ' + report.best.tps + ' tok/s）' : '）');
       } else {
         report.message = '所有档位均无法完成生成，建议换更小的量化版本';
       }
@@ -179,7 +205,10 @@ async function runCheck(modelPath, opts, onProgress, runId) {
   } finally {
     activeRuns.delete(id);
     cancelledRuns.delete(id);
-    try { engine.stopEngine(); } catch (_) {}
+    // Scoped stop: only release the engine this check started. An
+    // unconditional stopEngine() here killed a chat engine that had replaced
+    // or adopted it while the probe was running.
+    if (owned && myRunSeq != null) { try { engine.stopEngine({ onlyRunSeq: myRunSeq }); } catch (_) {} }
   }
   return report;
 }
