@@ -9,6 +9,9 @@ const modelCheck = require('./model-check');
 const updates = require('./updates');
 const telemetry = require('./telemetry');
 const crashReport = require('./crash-report');
+const modelInventory = require('./model-inventory');
+const modelLinks = require('./model-links');
+const contextFit = require('./context-fit');
 
 let mainWindow;
 const APP_VERSION = app.getVersion();
@@ -299,6 +302,17 @@ app.whenReady().then(async () => {
     // Persist a freshly generated token on first enable (status is authoritative
     // now that restore() waited for listening/error).
     if (restored.enabled && restored.token && !readSecret('apiToken')) writeSecret('apiToken', restored.token);
+    // The bind failed (port in use, timeout): remember it, so the next launch
+    // does not retry a doomed bind and the toggle does not keep lying.
+    if (restored && restored.ok === false && appSettings.apiServer && appSettings.apiServer.enabled) {
+      appSettings.apiServer.enabled = false;
+      try { atomicWriteJson(settingsPath, appSettings, true); } catch (e) { /* ignore */ }
+      logger.warn('[api-server] startup failed, API server disabled: ' + (restored.error || 'unknown'));
+    }
+    // restore() reports bind failures instead of swallowing them now.
+    if (restored && restored.ok === false) {
+      logger.error('api-server restore: ' + (restored.error || 'failed to start'));
+    }
   } catch (e) { logger.error('api-server restore failed', e); }
 
   // Tell the renderer if the previous session ended abnormally, so it can
@@ -548,8 +562,12 @@ ipcMain.handle('show-in-folder', async (event, filePath) => {
 
 ipcMain.handle('open-path', async (event, target) => {
   // Never let a renderer-supplied path launch an executable via the shell.
-  const ext = path.extname(String(target || '')).toLowerCase();
-  if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta'].includes(ext)) return false;
+  // Strip trailing dots/spaces first (Windows ignores them, so "evil.exe."
+  // would otherwise slip past extname) and blacklist shell resolvers too.
+  const pnorm = String(target || '').replace(/[.\s]+$/, '');
+  const ext = path.extname(pnorm).toLowerCase();
+  if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta',
+       '.lnk', '.pif', '.com', '.msc', '.cpl', '.jar', '.reg'].includes(ext)) return false;
   shell.openPath(String(target || ''));
   return true;
 });
@@ -945,6 +963,20 @@ ipcMain.on('flush-state', (event, payload) => {
       else workNotes.unshift(clean);
       atomicWriteJson(workNotesPath, workNotes, true);
     }
+    // Unfinished download queue: same keep-mapping as save-downloads. The
+    // renderer debounce kept getting reset by progress ticks and never fired
+    // during an active download, so without a flush here the queue vanished
+    // on every window close.
+    if (payload && Array.isArray(payload.downloads)) {
+      const keep = payload.downloads
+        .filter((t) => t && ['pending', 'downloading', 'paused', 'error', 'stalled'].includes(t.status))
+        .map((t) => ({
+          id: t.id, name: t.name, status: t.status === 'downloading' ? 'paused' : t.status,
+          loaded: t.loaded || 0, total: t.total || 0, task: t.task, error: t.error || '',
+          savedAt: Date.now(),
+        }));
+      atomicWriteJson(downloadsPath, keep, true);
+    }
     event.returnValue = true;
   } catch (err) {
     logger.warn('flush-state failed: ' + err.message);
@@ -1288,6 +1320,53 @@ ipcMain.handle('file-sha256', async (event, filePath) => {
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
+});
+
+// ---- Local model inventory (disk browser / recoverable cleanup) ----
+function currentModelFolders() {
+  try {
+    if (fs.existsSync(storePath)) {
+      const data = loadJsonSafe(storePath, null);
+      if (Array.isArray(data) && data.length) return data;
+    }
+  } catch (_) {}
+  try { return discoverModelFolders(); } catch (_) { return []; }
+}
+ipcMain.handle('inventory-build', async (event, candidates, gpus) => {
+  try { return modelInventory.buildInventory(candidates, gpus, currentModelFolders()); }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+ipcMain.handle('inventory-trash', async (event, filePath) => {
+  try { return await modelInventory.trashModel(filePath, currentModelFolders(), shell); }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+
+// ---- Share one model file across runners (hardlink / symlink) ----
+const modelLinksPath = path.join(app.getPath('userData'), 'model-links.json');
+ipcMain.handle('model-link-create', async (event, src, destDir) => {
+  try { return modelLinks.linkModel(src, destDir, currentModelFolders(), modelLinksPath); }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+ipcMain.handle('model-link-undo', async (event, linkPath) => {
+  try { return modelLinks.unlinkModel(linkPath, modelLinksPath); }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+ipcMain.handle('model-link-list', async () => {
+  try { return { ok: true, links: modelLinks.listLinks(modelLinksPath) }; }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+ipcMain.handle('model-link-runners', async () => {
+  try { return { ok: true, dirs: modelLinks.detectRunnerDirs() }; }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+});
+ipcMain.handle('model-link-pick-dir', async () => {
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory'], title: '选择运行器的模型目录',
+      defaultPath: path.join(app.getPath('home'), '.lmstudio', 'models'),
+    });
+    return result.canceled || !result.filePaths.length ? null : result.filePaths[0];
+  } catch (e) { return null; }
 });
 
 // ---- Scan depth setting ----
@@ -1675,28 +1754,84 @@ ipcMain.on('notify-download-done', (event, name) => {
 });
 
 // ---- File management: rename / move model file (batch-friendly IPC) ----
+// These IPC handlers are reachable from the renderer. Until now they accepted
+// ANY path (a compromised renderer could rename C:\Windows\... or move a
+// private desktop file). Mirror the same rules actions.js enforces for
+// model-proposed moves: source must be a regular file inside a configured
+// model folder, and the destination must not be a system directory.
+function loadConfiguredFolders() {
+  try {
+    const data = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    return Array.isArray(data) ? data.filter((x) => typeof x === 'string') : [];
+  } catch (_) { return []; }
+}
+function isProtectedPath(p) {
+  const n = path.resolve(String(p || '')).toLowerCase().replace(/\\/g, '/');
+  const sysRoot = path.parse(process.env.SystemRoot || 'C:\\Windows').root.toLowerCase().replace(/\\/g, '/');
+  const bad = [
+    sysRoot, sysRoot + 'windows', sysRoot + 'program files',
+    sysRoot + 'program files (x86)', sysRoot + 'programdata',
+  ];
+  if (bad.some((b) => n === b || n.startsWith(b + '/'))) return true;
+  // Profile internals (AppData, Default, Public) stay protected, but the rest
+  // of the user tree (Desktop / Downloads / custom model folders) must remain
+  // operable — a blanket "users" rule made rename/move unusable for every
+  // model stored under C:\Users.
+  const usersRoot = sysRoot + 'users/';
+  if (n.startsWith(usersRoot)) {
+    const rest = n.slice(usersRoot.length);
+    if (/^[^/]+\/appdata(\/|$)/.test(rest)) return true;
+    if (/^(public|default|default user|all users)(\/|$)/.test(rest)) return true;
+  }
+  return false;
+}
+function isModelFileInsideFolders(p, folders) {
+  const abs = path.resolve(String(p || ''));
+  const prefixes = (Array.isArray(folders) ? folders : [])
+    .filter((x) => typeof x === 'string' && x.length > 2)
+    .map((x) => path.resolve(x).toLowerCase().replace(/\\/g, '/') + '/');
+  const n = abs.toLowerCase().replace(/\\/g, '/');
+  return prefixes.some((pre) => n.startsWith(pre));
+}
+
 ipcMain.handle('rename-model-file', async (event, oldPath, newName) => {
   try {
-    const dir = path.dirname(oldPath);
+    const folders = loadConfiguredFolders();
+    const abs = path.resolve(String(oldPath || ''));
+    if (isProtectedPath(abs)) return { ok: false, error: '禁止操作系统目录' };
+    if (!isModelFileInsideFolders(abs, folders)) return { ok: false, error: '只能重命名模型目录中的文件' };
+    let st;
+    try { st = fs.lstatSync(abs); } catch (_) { return { ok: false, error: '源文件不存在' }; }
+    if (!st.isFile() || st.isSymbolicLink()) return { ok: false, error: '只能重命名普通模型文件' };
+    const dir = path.dirname(abs);
     const safe = String(newName).replace(/[<>:"|?*\\/]/g, '_').trim();
     if (!safe) return { ok: false, error: 'invalid name' };
     const newPath = path.join(dir, safe);
+    if (isProtectedPath(newPath)) return { ok: false, error: '禁止操作系统目录' };
     if (fs.existsSync(newPath)) return { ok: false, error: '目标文件已存在' };
-    fs.renameSync(oldPath, newPath);
+    fs.renameSync(abs, newPath);
     return { ok: true, path: newPath };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('move-model-files', async (event, filePaths, targetDir) => {
   try {
-    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+    const folders = loadConfiguredFolders();
+    const destDir = path.resolve(String(targetDir || ''));
+    if (isProtectedPath(destDir)) return { ok: false, error: '禁止移动到系统目录' };
+    if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
     const moved = [];
     const errors = [];
     for (let idx = 0; idx < filePaths.length; idx++) {
-      const src = filePaths[idx];
+      const src = path.resolve(String(filePaths[idx] || ''));
       const name = path.basename(src);
-      const dest = path.join(targetDir, name);
+      const dest = path.join(destDir, name);
       try {
+        if (isProtectedPath(src)) { errors.push(name + ': 禁止操作系统目录'); continue; }
+        if (!isModelFileInsideFolders(src, folders)) { errors.push(name + ': 只能移动模型目录中的文件'); continue; }
+        let st;
+        try { st = fs.lstatSync(src); } catch (_) { errors.push(name + ': 源文件不存在'); continue; }
+        if (!st.isFile() || st.isSymbolicLink()) { errors.push(name + ': 只能移动普通模型文件'); continue; }
         if (fs.existsSync(dest)) { errors.push(name + ': target exists'); continue; }
         try {
           fs.renameSync(src, dest); // same volume: instant
@@ -1706,9 +1841,9 @@ ipcMain.handle('move-model-files', async (event, filePaths, targetDir) => {
           // forever by the "target exists" check above.
           const total = fs.statSync(src).size;
           const tmp = dest + '.mlmove-part';
+          const read = fs.createReadStream(src);
+          const write = fs.createWriteStream(tmp);
           try {
-            const read = fs.createReadStream(src);
-            const write = fs.createWriteStream(tmp);
             const started = Date.now();
             let done = 0;
             let lastSent = 0;
@@ -1723,9 +1858,29 @@ ipcMain.handle('move-model-files', async (event, filePaths, targetDir) => {
               }
             }
             await new Promise((resolve, reject) => { write.end(resolve); write.once('error', reject); });
+            // Verify before the source is dropped: size first, then a tail
+            // hash so a silently corrupted copy (same size, wrong bytes)
+            // cannot lose the original.
+            const ds = fs.statSync(tmp);
+            if (ds.size !== total) throw new Error('复制校验失败：大小不一致');
+            const tailHash = (fp) => {
+              const st = fs.statSync(fp);
+              const len = Math.min(st.size, 1024 * 1024);
+              const fd = fs.openSync(fp, 'r');
+              try {
+                const buf = Buffer.allocUnsafe(len);
+                fs.readSync(fd, buf, 0, len, st.size - len);
+                return require('crypto').createHash('sha256').update(buf).digest('hex');
+              } finally { fs.closeSync(fd); }
+            };
+            if (tailHash(src) !== tailHash(tmp)) throw new Error('复制校验失败：内容不一致');
             fs.renameSync(tmp, dest); // atomic: dest appears only when complete
             fs.unlinkSync(src);
           } catch (copyErr) {
+            // Destroy both handles BEFORE unlinking: an open write handle made
+            // the unlink fail on Windows and left a stale .mlmove-part behind.
+            try { read.destroy(); } catch (_) {}
+            try { write.destroy(); } catch (_) {}
             try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
             throw copyErr;
           }
@@ -2019,16 +2174,36 @@ ipcMain.handle('export-diagnostics', async () => {
     if (fs.existsSync(logDir)) {
       for (const name of fs.readdirSync(logDir)) {
         const p = path.join(logDir, name);
-        try { if (fs.statSync(p).isFile()) zip.addLocalFile(p, 'logs'); } catch (_) {}
+        try {
+          if (fs.statSync(p).isFile()) {
+            zip.addFile('logs/' + name, Buffer.from(crashReport.sanitize(fs.readFileSync(p, 'utf8')), 'utf8'));
+          }
+        } catch (_) {}
       }
     }
-    for (const name of ['settings.json', 'folders.json', 'imported-models.json', 'chat-sessions.json']) {
+    // chat-sessions.json is NEVER bundled: it contains every prompt/answer.
+    // Provider entries and proxy URLs are also excluded from settings.
+    const safeSettings = {
+      theme: appSettings.theme, lang: appSettings.lang,
+      gpuEnabled: appSettings.gpuEnabled, thinkingEnabled: appSettings.thinkingEnabled,
+      backendPreference: appSettings.backendPreference,
+      downloadThreads: appSettings.downloadThreads, concurrent: appSettings.concurrent,
+      scanDepth: appSettings.scanDepth, engineTuning: appSettings.engineTuning,
+    };
+    zip.addFile('config/settings.json', Buffer.from(JSON.stringify(safeSettings, null, 2), 'utf8'));
+    for (const name of ['folders.json', 'imported-models.json']) {
       const p = path.join(app.getPath('userData'), name);
-      try { if (fs.existsSync(p)) zip.addLocalFile(p, 'config'); } catch (_) {}
+      try {
+        if (fs.existsSync(p)) {
+          zip.addFile('config/' + name, Buffer.from(crashReport.sanitize(fs.readFileSync(p, 'utf8')), 'utf8'));
+        }
+      } catch (_) {}
     }
     zip.addFile('README.txt', Buffer.from(
       'ModelLodge diagnostics bundle\n' +
-      'Logs and non-secret configuration only. Tokens/secrets are NOT included.\n' +
+      'Chat history (chat-sessions.json), provider secrets, proxy URLs and API tokens are NOT included.\n' +
+      'Logs and folder/model paths are passed through the local sanitizer (users, IPs, tokens and high-entropy strings are redacted).\n' +
+      'Review the bundle before sending it to anyone.\n' +
       'Generated: ' + new Date().toISOString() + '\n', 'utf8'));
     const dest = path.join(app.getPath('desktop'), 'ModelLodge-diagnostics-' + Date.now() + '.zip');
     zip.writeZip(dest);
@@ -2353,6 +2528,29 @@ ipcMain.handle('model-profile-remove', async (event, modelPath) => {
   try { modelCheck.removeProfile(app.getPath('userData'), modelPath); return { ok: true }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
+// Aggregate every saved health-check profile into a local benchmark board.
+ipcMain.handle('model-profile-board', async () => {
+  try {
+    const all = modelCheck.loadProfiles(app.getPath('userData')) || {};
+    const fsMod = require('fs'), pathMod = require('path');
+    const rows = Object.keys(all).map((modelPath) => {
+      const p = all[modelPath] || {};
+      let exists = false, name = pathMod.basename(modelPath), size = 0;
+      try { const st = fsMod.statSync(modelPath); exists = st.isFile(); size = st.size; } catch (_) {}
+      // Prefer the model's display name if the renderer supplied one.
+      return {
+        modelPath, name: p.name || name, size, exists,
+        tps: Number(p.tps) || 0,
+        ttftMs: Number(p.ttftMs) || 0,
+        gpuLayers: Number(p.gpuLayers) || 0,
+        ctx: Number(p.ctx) || 0,
+        backend: String(p.backendPreference || p.backend || ''),
+        probedAt: Number(p.probedAt || p.updatedAt) || 0,
+      };
+    });
+    return { ok: true, rows };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
 
 // Start the built-in engine on a GGUF file.
 ipcMain.handle('engine-start', async (event, modelPath, opts) => {
@@ -2408,14 +2606,62 @@ ipcMain.handle('engine-chat', async (event, messages, opts) => {
   const reqId = (opts && opts.reqId) || '';
   const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
   const forwardThink = deltaForwarder(event.sender, 'chat-reasoning', reqId);
+  const startedAt = Date.now();
+  let firstDeltaAt = 0;
   try {
     const st = engine.engineStatus();
     if (!st.running) return { ok: false, error: '引擎未运行' };
+    const ctx = Number(opts && opts.ctx) || st.ctx || 2048;
+    const fitted = contextFit.fitMessages(messages, ctx, { extraTokens: Number(opts && opts.extraTokens) || 0 });
+    if (fitted.promptTokens >= fitted.ctx) {
+      return { ok: false, error: '上下文仍然超出模型窗口，请缩短输入或新建对话' };
+    }
+    // Never force a minimum larger than what is left: the old Math.max(256,...)
+    // pushed an already-full prompt back over n_ctx and produced HTTP 400.
+    const outputBudget = fitted.ctx - fitted.promptTokens - 32;
     const callOpts = Object.assign({}, opts || {}, {
       onReasoning: (think) => forwardThink(think),
+      maxTokens: Math.max(16, Math.min(Number(opts && opts.maxTokens) || 2048, outputBudget)),
     });
-    const result = await engine.streamChat(st.port, messages, (delta) => forward(delta), callOpts);
-    return { ok: true, content: result.content, reasoning: result.reasoning, aborted: !!result.aborted };
+    const result = await engine.streamChat(st.port, fitted.messages, (delta) => {
+      if (!firstDeltaAt && delta) firstDeltaAt = Date.now();
+      forward(delta);
+    }, callOpts);
+    // First successful fast GPU chat becomes this model's profile automatically.
+    // Without this, the first session used generic auto settings and could run
+    // on CPU/Vulkan for minutes until the user manually ran 模型体检.
+    // Never save a slow/CPU run: that would permanently lock in the bad path.
+    if (result.ok && !result.aborted) {
+      try {
+        const now = engine.engineStatus();
+        if (now.running && now.model && (now.gpuLayers || 0) > 0 && now.backend !== 'cpu') {
+          const ud = app.getPath('userData');
+          if (!modelCheck.getProfile(ud, now.model)) {
+            const elapsed = Math.max(1, Date.now() - startedAt);
+            const ttftMs = firstDeltaAt ? Math.max(1, firstDeltaAt - startedAt) : 0;
+            if (ttftMs && ttftMs < 3000) {
+              let bytes = 0;
+              try { bytes = fs.statSync(now.model).size; } catch (_) {}
+              modelCheck.putProfile(ud, now.model, {
+                gpuLayers: now.gpuLayers || 0,
+                ctx: now.ctx || 4096,
+                backendPreference: now.backend || 'auto',
+                tps: Math.round((String(result.content || '').length / 4 / elapsed) * 1000 * 10) / 10,
+                ttftMs,
+                bytes,
+                autoApplied: true,
+                probedBy: 'first-chat',
+              });
+            }
+          }
+        }
+      } catch (_) { /* profile is best-effort; never break chat */ }
+    }
+    return {
+      ok: true, content: result.content, reasoning: result.reasoning,
+      aborted: !!result.aborted, trimmed: fitted.trimmed,
+      promptTokens: fitted.promptTokens, ctx: fitted.ctx,
+    };
   } catch (err) {
     logger.error('engine-chat failed', err);
     return { ok: false, error: err.message || String(err) };
@@ -2475,16 +2721,20 @@ ipcMain.handle('provider-chat', async (event, providerId, messages, opts) => {
     const checked = await validateProviderUrl(provider.baseUrl);
     if (!checked.ok) return { ok: false, error: checked.error };
     const key = readSecret('provider:' + providerId);
+    const fitted = contextFit.fitMessages(messages, Number(opts && opts.ctx) || 16384);
     const o = Object.assign({}, opts || {}, {
       onReasoning: (think) => forwardThink(think),
     });
     const result = await chat.streamProvider(
       { baseUrl: checked.url, model: provider.model, key, pinnedAddresses: checked.addresses },
-      messages,
+      fitted.messages,
       (delta) => forward(delta),
       o
     );
-    return { ok: true, content: result.content, reasoning: result.reasoning || '', aborted: !!result.aborted };
+    return {
+      ok: true, content: result.content, reasoning: result.reasoning || '',
+      aborted: !!result.aborted, trimmed: fitted.trimmed,
+    };
   } catch (err) {
     logger.error('provider-chat failed', err);
     telemetry.record('provider_fail');
@@ -2508,8 +2758,9 @@ ipcMain.handle('chat-send', async (event, backendKey, modelName, messages, opts)
   const reqId = (opts && opts.reqId) || '';
   const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
   try {
-    const result = await chat.streamChat(backendKey, modelName, messages, (delta) => forward(delta), opts);
-    return { ok: true, content: result.content, aborted: !!result.aborted };
+    const fitted = contextFit.fitMessages(messages, Number(opts && opts.ctx) || 4096);
+    const result = await chat.streamChat(backendKey, modelName, fitted.messages, (delta) => forward(delta), opts);
+    return { ok: true, content: result.content, aborted: !!result.aborted, trimmed: fitted.trimmed };
   } catch (err) {
     logger.error('chat-send failed', err);
     telemetry.record('chat_fail');
