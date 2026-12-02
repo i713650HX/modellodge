@@ -8,6 +8,7 @@
 // There is no persistent shell session and no unrestrained command execution.
 const { shell, dialog, clipboard, app } = require('electron');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -35,6 +36,8 @@ const ACTION_LABELS = {
   open_app: '打开应用',
   open_url: '打开网页',
   open_path: '打开文件或文件夹',
+  move_file: '移动文件或文件夹',
+  copy_file: '复制文件或文件夹',
   create_file: '创建文本文件',
   write_file: '写入文件',
   list_dir: '列出目录',
@@ -50,6 +53,7 @@ const ACTION_LABELS = {
 // chat context and could be sent out via a web search query.
 const CONFIRM_KEYS = new Set([
   'run_script', 'write_file', 'create_file', 'download_software', 'read_file', 'clipboard_read',
+  'move_file', 'copy_file',
 ]);
 
 const MAX_SCRIPT_MS = 30000;
@@ -93,21 +97,37 @@ function scriptBlockReason(script) {
   //   $env:USERPROFILE / $HOME / ~  -> C:\Users\...
   //   rm -r / del /s aliases        -> Remove-Item -Recurse
   //   string concat + quotes        -> removed
-  const home = String(os.homedir() || 'C:\\Users').replace(/\\/g, '\\\\');
+  // Single backslash form so the includes() check below matches what the
+  // normalized script text actually contains. A double-backslash home made
+  // the later home check dead code (see the old bug: inject vs compare).
+  const home = String(os.homedir() || 'C:\\Users').replace(/\\/g, '\\');
   let n = s
     .replace(/\$env:USERPROFILE\b/gi, home)
     .replace(/\$env:HOMEDRIVE\s*\+\s*\$env:HOMEPATH/gi, home)
     .replace(/\$home\b/gi, home)
     .replace(/(?<![\w])~(?![\w])/g, home)
+    // Alias expansion (delete-adjacent aliases first so longer names like
+    // rmdir are not shadowed by the shorter rd rule).
+    .replace(/\brmdir\b/gi, 'Remove-Item')
     .replace(/\brm\b/gi, 'Remove-Item')
     .replace(/\bdel\b/gi, 'Remove-Item')
+    .replace(/\berase\b/gi, 'Remove-Item')
+    .replace(/\bri\b/gi, 'Remove-Item')
     .replace(/\brd\b/gi, 'Remove-Item')
+    // Parameter abbreviations: PowerShell accepts -Rec for -Recurse,
+    // -Fo for -Force etc. Expand the unambiguous prefixes before matching.
+    .replace(/-(?:rec|recu|recur|recurse)\b/gi, '-Recurse')
+    .replace(/-(?:fo|forc|force)\b/gi, '-Force')
     .replace(/-rf\b/gi, '-Recurse -Force')
     .replace(/-r\b/gi, '-Recurse')
     .replace(/-f\b/gi, '-Force')
     .replace(/(['"`])\s*\+\s*\1/g, '')      // 'a' + 'b' -> 'ab'
     .replace(/["'`]/g, '')                    // strip quotes
+    .replace(/\//g, '\\')                     // C:/Users -> C:\Users (slash form bypass)
+    .replace(/\\\\/g, '\\')                    // collapse doubled separators
     .replace(/\s+/g, ' ');
+  // Home in the same form used above, for the includes check.
+  const homeCmp = home.toLowerCase();
   const rules = [
     [/\bformat-volume\b/i, '禁止格式化磁盘'],
     [/\bformat\s+[a-z]:/i, '禁止格式化磁盘'],
@@ -120,11 +140,14 @@ function scriptBlockReason(script) {
   ];
   for (const [re, reason] of rules) if (re.test(s) || re.test(n)) return reason;
   // Bulk-delete rules: any recursive removal targeting a drive root, the
-  // Users tree, or the home directory is refused even after confirmation.
+  // Users tree, the home directory, or a system directory is refused even
+  // after confirmation. Non-system absolute paths also require a second look
+  // from the confirm dialog, so they are blocked outright here.
   if (/\bremove-item\b/i.test(n) && /-recurse/i.test(n)) {
-    if (/[a-z]:\\/i.test(n)) return '禁止递归删除磁盘或用户目录';
     if (/\busers\b/i.test(n)) return '禁止递归删除用户目录';
-    if (n.toLowerCase().includes(home.toLowerCase().replace(/\\\\/g, '\\'))) return '禁止递归删除用户目录';
+    if (n.toLowerCase().includes(homeCmp)) return '禁止递归删除用户目录';
+    if (/\\windows\\|\\program files|\\programdata|\\system32/i.test(n)) return '禁止递归删除系统目录';
+    if (/[a-z]:\\/i.test(n)) return '禁止递归删除绝对路径目录';
   }
   if (/\bremove-item\b/i.test(n) && /-force\s+-recurse|-recurse\s+-force/i.test(n) && /[a-z]:\\/i.test(n)) {
     return '禁止强制递归删除磁盘目录';
@@ -185,6 +208,9 @@ async function confirmAction(key, param, mainWindow, scriptText) {
     lines.push('', '执行前请确认内容。脚本会在 30 秒后自动终止。');
   } else if (key === 'write_file' || key === 'create_file') {
     lines.push('', '目标：' + (param || '(未指定)'));
+  } else if (key === 'move_file' || key === 'copy_file') {
+    lines.push('', (key === 'move_file' ? '将移动：' : '将复制：') + (param || '(未指定)'),
+      key === 'move_file' ? '原位置的文件将被移走，请确认路径无误。' : '原位置的文件会保留，请确认路径无误。');
   } else if (key === 'download_software') {
     lines.push('', '将下载：' + (param || '(未指定)'));
   } else if (key === 'read_file') {
@@ -202,6 +228,137 @@ async function confirmAction(key, param, mainWindow, scriptText) {
     detail: lines.slice(1).join('\n'),
   });
   return r.response === 0;
+}
+
+// Parse "C:\src\file.lnk -> D:\" (also =>, →, or a bare | after the action key).
+function parseFileTransfer(raw) {
+  let s = String(raw || '').trim().replace(/^"|"$/g, '');
+  let parts = s.split(/\s*(?:=>|->|→)\s*/);
+  if (parts.length < 2) {
+    const i = s.indexOf('|');
+    if (i > 0) parts = [s.slice(0, i), s.slice(i + 1)];
+  }
+  if (parts.length < 2) return null;
+  const src = parts[0].trim().replace(/^"|"$/g, '');
+  const dest = parts.slice(1).join(' ').trim().replace(/^"|"$/g, '');
+  return src && dest ? { src, dest } : null;
+}
+
+// Users say "桌面上的自动点击器" while the real file is 自动点击器.lnk.
+// Models routinely drop the extension too. Resolve the common cases before
+// declaring "source not found"; the confirmation dialog shows the real path.
+function resolveSourcePath(p) {
+  if (fs.existsSync(p)) return p;
+  if (path.extname(p)) return p;
+  for (const ext of ['.lnk', '.url', '.txt', '.md', '.csv', '.docx', '.xlsx', '.pptx', '.pdf', '.png', '.jpg']) {
+    const candidate = p + ext;
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return p;
+}
+
+function protectedPath(p) {
+  const n = path.normalize(path.resolve(p)).replace(/[\\/]+$/, '').toLowerCase();
+  const sys = String(process.env.SystemRoot || 'C:\\Windows');
+  const blocked = [
+    path.join(sys, '').toLowerCase().replace(/[\\/]+$/, ''),
+    'c:\\program files', 'c:\\program files (x86)', 'c:\\programdata',
+  ];
+  return blocked.some((b) => n === b || n.startsWith(b + '\\'));
+}
+
+// mkdirSync on an existing drive root (D:\) throws EPERM on Windows. Skip
+// roots and already-existing directories entirely.
+function ensureDir(dir) {
+  if (!dir) return;
+  if (/^[A-Za-z]:[\\/]?$/.test(dir)) return;
+  if (fs.existsSync(dir)) return;
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function resolveTransferTarget(src, dest) {
+  let d = path.resolve(dest);
+  let st = null;
+  try { st = fs.statSync(d); } catch (_) {}
+  if (st && st.isFile()) throw new Error('目标位置已经是一个文件：' + d);
+  if (st && st.isDirectory()) {
+    d = path.join(d, path.basename(src));
+  } else if (/[\\/]$/.test(dest)) {
+    ensureDir(d);
+    d = path.join(d, path.basename(src));
+  }
+  ensureDir(path.dirname(d));
+  return d;
+}
+
+function treeBytes(p) {
+  const st = fs.statSync(p);
+  if (!st.isDirectory()) return st.size;
+  let total = 0;
+  for (const name of fs.readdirSync(p)) total += treeBytes(path.join(p, name));
+  return total;
+}
+
+function hashFileSync(p) {
+  const h = crypto.createHash('sha256');
+  const st = fs.statSync(p);
+  if (st.isDirectory()) return 'DIR';
+  const fd = fs.openSync(p, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+  } finally { fs.closeSync(fd); }
+  return h.digest('hex');
+}
+
+// Directory digest: sorted relative paths + each file's content hash. A
+// same-size but truncated/corrupted cross-volume copy cannot pass this.
+function treeDigest(root, base) {
+  const here = base === undefined ? root : base;
+  const h = crypto.createHash('sha256');
+  for (const name of fs.readdirSync(here).sort()) {
+    const p = path.join(here, name);
+    const rel = path.relative(root, p).replace(/\\/g, '/');
+    h.update(rel);
+    const st = fs.statSync(p);
+    if (st.isDirectory()) h.update(treeDigest(root, p));
+    else h.update(hashFileSync(p));
+  }
+  return h.digest('hex');
+}
+
+// Same-volume rename is instant; cross-volume needs copy+verify+delete.
+function transferPath(src, target, copyOnly) {
+  const st = fs.statSync(src);
+  if (st.isDirectory()) {
+    const n = path.normalize(path.resolve(src)).toLowerCase();
+    const t = path.normalize(path.resolve(target)).toLowerCase();
+    if (t === n || t.startsWith(n + '\\')) throw new Error('不能把文件夹移动到它自己里面');
+  }
+  if (!copyOnly) {
+    try {
+      fs.renameSync(src, target);
+      return { copied: false };
+    } catch (e) {
+      if (e.code !== 'EXDEV') throw e;
+    }
+  }
+  if (st.isDirectory()) {
+    fs.cpSync(src, target, { recursive: true, errorOnExist: true, force: false });
+    const ok = treeBytes(src) === treeBytes(target) && treeDigest(src) === treeDigest(target);
+    if (!ok) throw new Error('跨盘复制校验失败：源文件已保留，目标副本请手动检查');
+    if (!copyOnly) fs.rmSync(src, { recursive: true, force: false });
+  } else {
+    fs.copyFileSync(src, target, fs.constants.COPYFILE_EXCL);
+    const ok = hashFileSync(src) === hashFileSync(target);
+    if (!ok) {
+      try { fs.renameSync(target, target + '.bad'); } catch (_) {}
+      throw new Error('跨盘复制 SHA256 校验失败：源文件已保留，损坏副本已隔离为 .bad');
+    }
+    if (!copyOnly) fs.unlinkSync(src);
+  }
+  return { copied: true };
 }
 
 // Returns { ok, message, canceled?, info?, output? }. mainWindow is used for dialogs.
@@ -223,10 +380,14 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
     }
     case 'open_path': {
       if (!param) return { ok: false, error: '没有给出路径' };
-      // Same executable blacklist as the guarded open-path IPC. A model's
-      // [[ACTION:open_path]] must not be able to launch arbitrary .exe/.bat/...
-      const ext = require('path').extname(String(param)).toLowerCase();
-      if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta'].includes(ext)) {
+      // Same executable blacklist as the guarded open-path IPC. Strip
+      // trailing dots/spaces first (Windows ignores them, so "evil.exe."
+      // would otherwise slip past extname) and treat shell resolvers
+      // (.lnk/.pif/.com/.msc/.cpl) as executable too.
+      const pnorm = String(param).replace(/[.\s]+$/, '');
+      const ext = require('path').extname(pnorm).toLowerCase();
+      if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta',
+           '.lnk', '.pif', '.com', '.msc', '.cpl', '.jar', '.reg'].includes(ext)) {
         return { ok: false, error: '出于安全考虑，不允许直接打开可执行文件或脚本' };
       }
       const err = await shell.openPath(param);
@@ -281,11 +442,42 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
         ],
       });
       if (canceled || !filePath) return { ok: false, canceled: true };
+      if (protectedPath(filePath) || protectedPath(path.dirname(filePath))) {
+        return { ok: false, error: '出于系统安全考虑，不允许写入 Windows / Program Files / ProgramData' };
+      }
       try {
         fs.writeFileSync(filePath, opts.content || '', 'utf8');
         return { ok: true, message: '已写入：' + filePath };
       } catch (e) {
         return { ok: false, error: e.message };
+      }
+    }
+    case 'move_file':
+    case 'copy_file': {
+      const parsed = parseFileTransfer(param);
+      if (!parsed) {
+        return { ok: false, error: '请写成「源完整路径 -> 目标目录」，例如 C:\\Users\\我\\Desktop\\工具.lnk -> D:\\' };
+      }
+      const rawSrc = path.resolve(parsed.src);
+      const src = resolveSourcePath(rawSrc);
+      if (!fs.existsSync(src)) return { ok: false, error: '源文件或文件夹不存在：' + rawSrc + '（也试过常见扩展名，未找到）' };
+      if (protectedPath(src)) return { ok: false, error: '出于系统安全考虑，不允许移动 Windows / Program Files / ProgramData 里的项目' };
+      let target;
+      try { target = resolveTransferTarget(src, parsed.dest); }
+      catch (e) { return { ok: false, error: e.message }; }
+      if (fs.existsSync(target)) return { ok: false, error: '目标位置已存在同名项目：' + target };
+      if (protectedPath(path.dirname(target)) || protectedPath(target)) {
+        return { ok: false, error: '出于系统安全考虑，不允许写入 Windows / Program Files / ProgramData' };
+      }
+      if (!(await confirmAction(key, src + '  →  ' + target, mainWindow))) return { ok: false, canceled: true };
+      try {
+        const r = transferPath(src, target, key === 'copy_file');
+        const verb = key === 'move_file' ? '已移动' : '已复制';
+        const matched = src !== rawSrc ? '（已匹配到 ' + path.basename(src) + '）' : '';
+        const hint = r.copied ? '（跨磁盘，已复制并校验后清理源）' : '';
+        return { ok: true, message: verb + matched + '：' + target + hint };
+      } catch (e) {
+        return { ok: false, error: (key === 'move_file' ? '移动失败' : '复制失败') + '：' + e.message };
       }
     }
     case 'system_info': {
@@ -351,6 +543,12 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
 
 module.exports = {
   executeAction,
+  parseFileTransfer,
+  resolveSourcePath,
+  protectedPath,
+  ensureDir,
+  resolveTransferTarget,
+  transferPath,
   ACTION_LABELS,
   APP_ALIASES,
   CONFIRM_KEYS,
