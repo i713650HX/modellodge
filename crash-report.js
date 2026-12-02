@@ -60,6 +60,16 @@ function sanitize(value) {
   s = s.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'\s]+/gi, '<USER>');
   s = s.replace(/[\\/]+Users[\\/]+[^\\/"'\s]+/g, '<USER>');
   s = s.replace(/[\\/]+home[\\/]+[^\\/"'\s]+/g, '<HOME>');
+  // Any other drive-absolute path (D:\models\Qwen...gguf) — keep only the
+  // final file name so the report stays diagnosable without leaking the
+  // user's folder layout. Matches the header promise of "no file contents".
+  s = s.replace(/([A-Za-z]:[\\/](?:[^\\/"'\s:*?<>|]+[\\/])+)([^\\/"'\s:*?<>|]+)/g,
+    (_m, _dir, base) => '<PATH>/' + base);
+  // IPv4 / IPv6 — the header promises IPs are never kept. IPv6 only when it
+  // has a '::' collapse or 4+ hex: groups, so "12:34:56" timestamps survive.
+  s = s.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<IP>');
+  s = s.replace(/\b(?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4})?(?::[0-9a-f]{1,4})*\b/gi, '<IP6>');
+  s = s.replace(/\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b/gi, '<IP6>');
   // Exact stored credentials (any shape), then a long high-entropy fallback.
   for (const sec of knownSecrets) {
     if (sec && s.indexOf(sec) >= 0) s = s.split(sec).join('<REDACTED>');
