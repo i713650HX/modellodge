@@ -62,6 +62,9 @@ function httpGet(url, timeoutMs, redirects) {
         res.resume();
         if (hops >= 3) return reject(new Error('重定向次数过多'));
         const u = new URL(res.headers.location, url);
+        // Host AND protocol must match: a redirect to http://bing.com would
+        // pass the host check but leak the query over plaintext.
+        if (u.protocol !== 'https:') return reject(new Error('重定向协议不受信任'));
         if (!allowedSearchHost(u.hostname)) return reject(new Error('重定向目标不受信任'));
         const next = u.toString();
         if (next === url) return reject(new Error('重定向循环'));
