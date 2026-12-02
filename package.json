@@ -1,6 +1,6 @@
 {
   "name": "modellodge",
-  "version": "2.5.4",
+  "version": "2.6.0",
   "description": "ModelLodge 本地模型管理器 — 下载、管理、显存适配与校验",
   "main": "main.js",
   "author": "ModelLodge Team",
@@ -37,6 +37,9 @@
       "updates.js",
       "telemetry.js",
       "crash-report.js",
+      "model-inventory.js",
+      "model-links.js",
+      "context-fit.js",
       "vram.js",
       "brands.js",
       "logger.js",
