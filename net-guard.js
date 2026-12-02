@@ -67,13 +67,35 @@ function isBlockedIp(addr) {
     if (groups[0] >= 0xfe80 && groups[0] <= 0xfebf) return true;
     // fc00::/7 unique-local: first group 0xfc00..0xfdff.
     if (groups[0] >= 0xfc00 && groups[0] <= 0xfdff) return true;
+    // fec0::/10 site-local, ff00::/8 multicast, 2001:db8::/32 documentation.
+    if (groups[0] >= 0xfec0 && groups[0] <= 0xfeff) return true;
+    if (groups[0] >= 0xff00) return true;
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
     return false;
   }
-  if (/^127\./.test(a)) return false;
-  if (/^10\./.test(a) || /^192\.168\./.test(a) || /^169\.254\./.test(a) || /^0\./.test(a)) return true;
-  const m = a.match(/^172\.(\d+)\./);
-  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
-  return false; // a hostname, not an IP — resolved by resolveSafeHost below
+
+  if (net.isIP(a) !== 4) return false; // a hostname — resolved by resolveSafeHost
+  if (/^127\./.test(a)) return false; // loopback is a legitimate local backend
+  const p = a.split('.').map(Number);
+  const n = (((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0);
+  const inRange = (base, bits) => ((n & (0xffffffff << (32 - bits))) >>> 0) === (base >>> 0);
+  // 0/8, 10/8, 100.64/10 (CGNAT — cloud metadata), 127/8 handled above,
+  // 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.168/16,
+  // 198.18/15, 198.51.100/24, 203.0.113/24, 224/4 multicast, 240/4 reserved.
+  if (inRange(0x00000000, 8)) return true;
+  if (inRange(0x0a000000, 8)) return true;
+  if (inRange(0x64400000, 10)) return true;
+  if (inRange(0xa9fe0000, 16)) return true;
+  if (inRange(0xac100000, 12)) return true;
+  if (inRange(0xc0000000, 24)) return true;
+  if (inRange(0xc0000200, 24)) return true;
+  if (inRange(0xc0a80000, 16)) return true;
+  if (inRange(0xc6120000, 15)) return true;
+  if (inRange(0xc6336400, 24)) return true;
+  if (inRange(0xcb007100, 24)) return true;
+  if (inRange(0xe0000000, 4)) return true;
+  if (inRange(0xf0000000, 4)) return true;
+  return false;
 }
 
 // Resolve a host exactly once and validate EVERY answer. Mixed answers (one
