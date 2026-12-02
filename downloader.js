@@ -5,6 +5,7 @@ const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { URL } = require('url');
 const netGuard = require('./net-guard');
 
@@ -90,22 +91,35 @@ function getJSON(url, redirects = 0) {
 
 // Generic JSON request (GET / PUT / POST) with automatic retry on
 // transient network failures (the CN mirrors time out fairly often).
-async function requestJSON(method, url, bodyObj, redirects = 0, attempt = 0) {
+// Metadata APIs (model search / README / file lists) also follow redirects.
+// A compromised mirror must not be able to bounce a Bearer-bearing request
+// into cloud metadata or the LAN; validate + pin every redirect target too.
+async function guardRedirectTarget(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl)); }
+  catch (_) { return { ok: false, error: '重定向地址无效' }; }
+  if (!/^https?:$/.test(u.protocol)) return { ok: false, error: '重定向协议不被允许' };
+  const checked = await netGuard.resolveSafeHost(u.hostname);
+  if (!checked.ok) return checked;
+  return { ok: true, lookup: netGuard.pinnedLookup(checked.addresses) };
+}
+
+async function requestJSON(method, url, bodyObj, redirects = 0, attempt = 0, lookup) {
   try {
-    return await requestJSONOnce(method, url, bodyObj, redirects);
+    return await requestJSONOnce(method, url, bodyObj, redirects, lookup);
   } catch (err) {
     const retriable = err && (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET' ||
       err.code === 'ECONNREFUSED' || err.code === 'EPIPE' || err.code === 'EAI_AGAIN' ||
       /timeout|socket hang up/i.test(err.message || ''));
     if (retriable && attempt < 2) {
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
-      return requestJSON(method, url, bodyObj, redirects, attempt + 1);
+      return requestJSON(method, url, bodyObj, redirects, attempt + 1, lookup);
     }
     throw err;
   }
 }
 
-function requestJSONOnce(method, url, bodyObj, redirects) {
+function requestJSONOnce(method, url, bodyObj, redirects, lookup) {
   return new Promise((resolve, reject) => {
     if (redirects > 5) return reject(new Error('too many redirects'));
     const lib = url.startsWith('https:') ? https : http;
@@ -116,11 +130,15 @@ function requestJSONOnce(method, url, bodyObj, redirects) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(body);
     }
-    const req = lib.request(url, { method, headers, agent: agentFor(url) }, (res) => {
+    const req = lib.request(url, { method, headers, agent: agentFor(url), lookup }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();
-        return requestJSON(method, next, bodyObj, redirects + 1).then(resolve, reject);
+        guardRedirectTarget(next).then((g) => {
+          if (!g.ok) return reject(new Error(g.error));
+          return requestJSON(method, next, bodyObj, redirects + 1, 0, g.lookup).then(resolve, reject);
+        }).catch(reject);
+        return;
       }
       if (res.statusCode !== 200) {
         res.resume();
@@ -304,30 +322,34 @@ async function getReadme(repoId, sourceKey, revision) {
 }
 
 // Raw text GET helper (with retry on transient network failures)
-async function getText(url, redirects = 0) {
+async function getText(url, redirects = 0, lookup) {
   try {
-    return await getTextOnce(url, redirects);
+    return await getTextOnce(url, redirects, lookup);
   } catch (err) {
     const retriable = err && (err.code === 'ETIMEDOUT' || err.code === 'ECONNRESET' ||
       err.code === 'EPIPE' || err.code === 'EAI_AGAIN' || /timeout|socket hang up/i.test(err.message || ''));
     if (retriable && redirects < 4) {
       await new Promise((r) => setTimeout(r, 500 * (redirects + 1)));
-      return getText(url, redirects + 1);
+      return getText(url, redirects + 1, lookup);
     }
     throw err;
   }
 }
 
-function getTextOnce(url, redirects) {
+function getTextOnce(url, redirects, lookup) {
   return new Promise((resolve, reject) => {
     if (redirects > 5) return reject(new Error('too many redirects'));
     const lib = url.startsWith('https:') ? https : http;
     const headers = { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) };
-    const req = lib.get(url, { headers, agent: agentFor(url) }, (res) => {
+    const req = lib.get(url, { headers, agent: agentFor(url), lookup }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const next = new URL(res.headers.location, url).toString();
-        return getText(next, redirects + 1).then(resolve, reject);
+        guardRedirectTarget(next).then((g) => {
+          if (!g.ok) return reject(new Error(g.error));
+          return getText(next, redirects + 1, g.lookup).then(resolve, reject);
+        }).catch(reject);
+        return;
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
       let data = '';
@@ -371,11 +393,15 @@ async function getModelFiles(repoId, sourceKey, revision) {
       let quant = null;
       const qm = fname.match(/(iq\d[\w_]*|q\d[\w_]*|fp16|fp32|bf16|f16|f32)/i);
       if (qm) quant = qm[1].toUpperCase();
+      // HF LFS objects expose the content SHA256 in lfs.oid (64 hex chars).
+      // When present we verify the download byte-for-byte after it lands.
+      const lfsOid = s.lfs && /^[a-f0-9]{64}$/i.test(s.lfs.oid || '') ? s.lfs.oid.toLowerCase() : null;
       return {
         name: fname,
         path: s.rfilename,
         size: s.size || null,
         quant,
+        sha256: lfsOid,
         type: detectFileType(fname),
         isModel: modelExts.test(fname),
         dir: path.dirname(s.rfilename),
@@ -415,7 +441,9 @@ async function getModelScopeFiles(repoId, revision) {
       const qm = fname.match(/(iq\d[\w_]*|q\d[\w_]*|fp16|fp32|bf16|f16|f32)/i);
       if (qm) quant = qm[1].toUpperCase();
       const size = f.Size ? parseInt(f.Size, 10) : null;
+      const sha = (f.Sha256 || f.sha256 || '');
       return { name: fname, path: f.Path, size: isFinite(size) ? size : null, quant,
+        sha256: /^[a-f0-9]{64}$/i.test(sha) ? sha.toLowerCase() : null,
         type: detectFileType(fname), isModel: modelExts.test(fname), dir: path.dirname(f.Path) };
     })
     .sort((a, b) => (b.isModel - a.isModel));
@@ -551,6 +579,34 @@ function fileNameFromUrl(url) {
   }
 }
 
+// Stream a file through SHA256 without loading it into memory. Used only when
+// the remote metadata supplied an expected hash, so we never hash blindly.
+async function hashFile(filePath) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex').toLowerCase();
+}
+
+// Verify every downloaded file whose entry carried an expected SHA256.
+// Results are advisory: a mismatch is reported but never deletes the file.
+async function verifyDownloads(planned, skipped, onProgress, id) {
+  const checks = [];
+  for (const p of planned) {
+    const expected = p.sha256 || (p.file && p.file.sha256);
+    if (!expected || !fs.existsSync(p.destPath)) continue;
+    try {
+      onProgress({ id, status: 'verifying', name: p.fileName });
+      const actual = await hashFile(p.destPath);
+      const ok = actual === String(expected).toLowerCase();
+      checks.push({ name: p.fileName, expected, actual, ok });
+      onProgress({ id, status: 'verified', name: p.fileName, ok });
+    } catch (e) {
+      checks.push({ name: p.fileName, expected, ok: false, error: e.message });
+    }
+  }
+  return checks;
+}
+
 async function downloadFile(task, onProgress) {
   const { id, destDir } = task;
   const entries = buildDownloadEntries(task);
@@ -617,10 +673,35 @@ async function downloadFile(task, onProgress) {
       if (!res.ok) return res;
     }
 
+    // Integrity check. A mismatch is a FAILED download, not a warning: the
+    // corrupt bytes are quarantined as .bad so they can never be loaded as a
+    // model. Callers can opt into keeping them with task.keepCorrupt.
+    let verification = [];
+    try { verification = await verifyDownloads(planned, true, onProgress, id); }
+    catch (e) { verification = [{ name: '', ok: false, error: e.message }]; }
+    const bad = verification.filter((v) => !v.ok);
+    if (bad.length && !task.keepCorrupt) {
+      for (const v of bad) {
+        const p = planned.find((x) => x.fileName === v.name);
+        if (!p || !fs.existsSync(p.destPath)) continue;
+        try { fs.renameSync(p.destPath, p.destPath + '.bad'); } catch (_) {}
+      }
+      onProgress({ id, status: 'hash-mismatch', name: bad[0].name, ok: false });
+      return {
+        ok: false,
+        error: 'SHA256 校验失败，损坏文件已隔离为 .bad：' + (bad[0].name || '未知文件'),
+        verification,
+        files: planned.map((p) => p.destPath),
+      };
+    }
+
     const doneTotal = groupLoaded || groupTotal;
     onProgress({ id, status: 'done', loaded: doneTotal,
       total: groupTotalKnown ? groupTotal : doneTotal, speed: 0 });
-    return { ok: true, path: planned[0].destPath, files: planned.map((p) => p.destPath) };
+    return {
+      ok: true, path: planned[0].destPath,
+      files: planned.map((p) => p.destPath), verification,
+    };
   } finally {
     if (activeDownloads.get(id) === ctrl) activeDownloads.delete(id);
   }
@@ -632,6 +713,7 @@ function buildDownloadEntries(task) {
     return [{
       fileName: task.fileName || fileNameFromUrl(task.url),
       url: task.url, size: task.size || 0,
+      sha256: task.sha256 || '',
       lookup: task.lookup, // pinned IP from main's SSRF validation
     }];
   }
@@ -640,6 +722,7 @@ function buildDownloadEntries(task) {
       fileName: f.name,
       url: formatUrl(task.repoId, f.path, task.sourceKey, task.revision),
       size: f.size || 0,
+      sha256: f.sha256 || (f.lfs && f.lfs.oid) || '',
       file: f,
     }));
   }
@@ -648,6 +731,7 @@ function buildDownloadEntries(task) {
       fileName: task.file.name,
       url: formatUrl(task.repoId, task.file.path, task.sourceKey, task.revision),
       size: task.file.size || 0,
+      sha256: task.file.sha256 || (task.file.lfs && task.file.lfs.oid) || '',
       file: task.file,
     }];
   }
@@ -678,7 +762,9 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
 
   // Honor the same conflict policy as the single-stream path. Without this,
   // the final renameSync would overwrite an existing model even under 'skip'.
-  const hasSegments = segPaths.some((f) => fs.existsSync(f));
+  // Look for ANY leftover segment (older runs may have used a larger n).
+  const straySeg = (i) => fs.existsSync(partPath + '.seg' + i);
+  const hasSegments = Array.from({ length: 32 }, (_, i) => straySeg(i)).some(Boolean);
   if (fs.existsSync(destPath) && !fs.existsSync(partPath) && !hasSegments) {
     const localSize = fs.statSync(destPath).size;
     if (localSize === total) {
@@ -690,16 +776,36 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
         setBase(localSize);
         return { ok: true, skipped: true };
       }
-    } else {
+    } else if (conflict === 'overwrite') {
       try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+    } else {
+      // Size mismatch, but 'skip' must NEVER delete what is already on disk.
+      setBase(localSize);
+      return { ok: true, skipped: true };
     }
   }
+
+  // Segment boundary safety: segs written under a different thread count (n)
+  // or for a different total size do not line up with the current ranges —
+  // resuming them would splice bytes at the wrong offsets and corrupt the
+  // merged file. Persist n+total in a meta file and wipe segs on mismatch.
+  const metaPath = partPath + '.segmeta';
+  const metaStr = n + ':' + total;
+  if (hasSegments) {
+    let oldMeta = '';
+    try { oldMeta = fs.readFileSync(metaPath, 'utf8').trim(); } catch (e) { /* ignore */ }
+    if (oldMeta !== metaStr) {
+      for (let i = 0; i < 32; i++) { try { fs.unlinkSync(partPath + '.seg' + i); } catch (e) { /* ignore */ } }
+    }
+  }
+  try { fs.writeFileSync(metaPath, metaStr); } catch (e) { /* ignore */ }
 
   // A leftover single-stream .part is not valid segment state — but it holds
   // real downloaded bytes. Deleting it silently threw away hours of progress
   // when the user simply raised the thread count. Fall back to the single
   // stream path, which knows how to resume from .part via Range.
   if (fs.existsSync(partPath) && !segPaths.some((sp) => fs.existsSync(sp))) {
+    try { fs.unlinkSync(metaPath); } catch (e) { /* ignore */ }
     return downloadOneFile(p, ctrl, conflict, onProgress, setBase);
   }
   for (let i = 0; i < n; i++) {
@@ -826,6 +932,7 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
     ctrl.cancelled = true;
     for (const s of streams.concat(ctrl.streams)) { try { s.destroy(); } catch (_) {} }
     for (const sp of segPaths) { try { fs.unlinkSync(sp); } catch (_) {} }
+    try { fs.unlinkSync(metaPath); } catch (_) {}
     throw e;
   } finally {
     clearInterval(timer);
@@ -835,6 +942,7 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   if (ctrl.cancelled) return { ok: false, cancelled: true };
   if (rangeRejected) {
     for (const sp of segPaths) { try { fs.unlinkSync(sp); } catch (e) { /* ignore */ } }
+    try { fs.unlinkSync(metaPath); } catch (e) { /* ignore */ }
     return downloadOneFile(p, ctrl, conflict, onProgress, setBase);
   }
 
@@ -860,12 +968,22 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   }
 
   fs.renameSync(partPath, destPath);
+  try { fs.unlinkSync(metaPath); } catch (e) { /* ignore */ }
   // setBase already added this file's bytes to the group counter; calling
   // onProgress(total,...) here double-counted it (groupLoaded + total), so
   // the bar jumped over 100% and then fell back. The group 'done' event
   // reports the authoritative groupLoaded next.
   setBase(total);
   return { ok: true };
+}
+
+// Network errors worth retrying with resume (as opposed to fatal ones like
+// ENOSPC or a 4xx that must surface immediately).
+function isRetriableNetError(e) {
+  const code = e && e.code;
+  return code === 'ETIMEDOUT' || code === 'ECONNRESET' || code === 'EPIPE' ||
+    code === 'EAI_AGAIN' || code === 'ENETUNREACH' || code === 'ECONNABORTED' ||
+    /timeout|socket hang up|aborted/i.test(String((e && e.message) || ''));
 }
 
 // Download one file with resume / stall-retry; returns { ok, cancelled }.
@@ -891,8 +1009,12 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
         setBase(localSize);
         return { ok: true, skipped: true };
       }
-    } else {
+    } else if (conflict === 'overwrite') {
       try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+    } else {
+      // Size mismatch, but 'skip' must NEVER delete what is already on disk.
+      setBase(localSize);
+      return { ok: true, skipped: true };
     }
   }
 
@@ -911,7 +1033,18 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     const headers = { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) };
     if (startByte > 0) headers.Range = 'bytes=' + startByte + '-';
 
-    let res = await requestOnce(url, { headers, lookup });
+    let res;
+    try {
+      res = await requestOnce(url, { headers, lookup });
+    } catch (e) {
+      // A dropped connection before the response is no different from a
+      // stall mid-body: retry with resume instead of failing the whole file.
+      if (isRetriableNetError(e) && attempt < MAX_STALL_RETRIES) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      throw e;
+    }
     if (startByte > 0 && res.statusCode === 200) { startByte = 0; mode = 'w'; }
     else if (res.statusCode === 416) {
       res.resume();
@@ -949,8 +1082,13 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     if (startByte > 0 && totalBytes > 0 && startByte >= totalBytes) {
       startByte = 0; mode = 'w';
       res.destroy();
-      const res2 = await requestOnce(url, { headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) }, lookup });
-      res = res2;
+      try {
+        const res2 = await requestOnce(url, { headers: { 'User-Agent': USER_AGENT, ...authHeaders(hfToken, url) }, lookup });
+        res = res2;
+      } catch (e) {
+        if (isRetriableNetError(e) && attempt < MAX_STALL_RETRIES) continue;
+        throw e;
+      }
       if (res.statusCode !== 200 && res.statusCode !== 206) {
         res.resume(); throw new Error('HTTP ' + res.statusCode);
       }
@@ -1015,11 +1153,15 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     });
 
     if (attemptResult.kind === 'cancel') return { ok: false, cancelled: true };
-    if (attemptResult.kind === 'error') throw attemptResult.error;
-    if (attemptResult.kind === 'stall') {
+    // Mid-stream network errors used to abort the whole file outright. Treat
+    // them like a stall: retry with resume from .part. Non-network errors
+    // (e.g. ENOSPC) still fail immediately.
+    const netErr = attemptResult.kind === 'error' ? attemptResult.error : null;
+    if (netErr && !isRetriableNetError(netErr)) throw netErr;
+    if (attemptResult.kind === 'stall' || netErr) {
       stallRetries = attempt + 1;
       if (stallRetries > MAX_STALL_RETRIES) {
-        return { ok: false, error: 'download stalled after ' + MAX_STALL_RETRIES + ' retries' };
+        return { ok: false, error: netErr ? ('download failed: ' + (netErr.message || netErr)) : ('download stalled after ' + MAX_STALL_RETRIES + ' retries') };
       }
       continue; // loop continues: re-open from .part (resume)
     }
@@ -1174,6 +1316,8 @@ module.exports = {
   safeFileName,
   containedPath,
   downloadFile,
+  hashFile,
+  guardRedirectTarget,
   setDownloadThreads,
   getDownloadThreads,
   cancelDownload,
