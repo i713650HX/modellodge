@@ -167,7 +167,10 @@ function stats(idx) {
   return {
     docs: (idx.docs || []).length,
     chunks: (idx.chunks || []).length,
-    documents: (idx.docs || []).slice(-20).reverse().map((d) => ({
+    // Full list (newest first). The UI used to silently slice(-20), which made
+    // older documents invisible and undeletable. Keep every entry here and let
+    // the renderer decide how much to show at once.
+    documents: (idx.docs || []).slice().reverse().map((d) => ({
       id: d.id, name: d.name, chunks: d.chunks, addedAt: d.addedAt,
     })),
   };
@@ -224,7 +227,15 @@ function retrieve(userData, question, topK) {
   return {
     ok: true,
     context: parts.join('\n\n'),
-    matches: kept.map((s) => ({ name: s.chunk.docName, score: Math.round(s.score * 100) / 100 })),
+    matches: kept.map((s) => ({
+      name: s.chunk.docName,
+      score: Math.round(s.score * 100) / 100,
+      // Enough for the UI to show *why* a chunk matched — without this the
+      // "检索测试" panel is useless for debugging RAG quality.
+      docId: s.chunk.docId,
+      index: s.chunk.index,
+      text: String(s.chunk.text || '').slice(0, 240),
+    })),
   };
 }
 
