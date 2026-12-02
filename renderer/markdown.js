@@ -21,16 +21,21 @@
       const idx = codes.push('<code class="md-code">' + code + '</code>') - 1;
       return '\u0000C' + idx + '\u0000';
     });
-    // Links: only http(s); the URL has been escaped already.
+    // Links: only http(s); the URL has been escaped already. Mask the whole
+    // anchor as a placeholder BEFORE emphasis passes - a `*` inside the label
+    // or URL used to pair with a `*` elsewhere and mangle the anchor HTML.
+    const links = [];
     s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi, (m, label, url) => {
-      return '<a class="md-link" href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+      const idx = links.push('<a class="md-link" href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>') - 1;
+      return '\u0000L' + idx + '\u0000';
     });
     // Any non-http(s) link target: drop the scheme entirely so dangerous
     // strings like javascript: never survive even as visible text.
     s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => label);
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    // Restore protected inline code last.
+    // Restore protected spans last (links before inline code).
+    s = s.replace(/\u0000L(\d+)\u0000/g, (m, n) => links[Number(n)] || '');
     s = s.replace(/\u0000C(\d+)\u0000/g, (m, n) => codes[Number(n)] || '');
     return s;
   }
