@@ -57,6 +57,7 @@ const el = {
   detailPath: document.getElementById('detail-path'),
   cmdLlamaserver: document.getElementById('cmd-llamaserver'),
   cmdOllama: document.getElementById('cmd-ollama'),
+  cmdShared: document.getElementById('cmd-shared'),
   aboutModal: document.getElementById('about-modal'),
   aboutVersion: document.getElementById('about-version'),
   aboutDetails: document.getElementById('about-details'),
@@ -624,6 +625,9 @@ function buildCommands(m) {
   return {
     server: serverArgs,
     ollama: ollamaArgs + '  # Modelfile: FROM ' + quoteWinArg(m.path),
+    // Cross-runner reuse: LM Studio can add this file by absolute path with no copy,
+    // so several runtimes share one set of weights instead of duplicating disk space.
+    shared: m.path,
   };
 }
 
@@ -720,6 +724,11 @@ function openDrawer(filePath) {
   el.cmdOllama.textContent = cmd.ollama;
   el.cmdLlamaserver.setAttribute('data-cmd', cmd.server);
   el.cmdOllama.setAttribute('data-cmd', cmd.ollama);
+  if (el.cmdShared) {
+    el.cmdShared.textContent = cmd.shared;
+    el.cmdShared.setAttribute('data-cmd', cmd.shared);
+    el.cmdShared.title = cmd.shared;
+  }
 
   el.drawer.classList.remove('hidden');
   el.drawerOverlay.classList.remove('hidden');
@@ -1237,6 +1246,7 @@ if (provTest) provTest.addEventListener('click', async () => {
     const cfg = {
       baseUrl: (document.getElementById('prov-url').value || '').trim(),
       key: (document.getElementById('prov-key').value || '').trim(),
+      model: (document.getElementById('prov-model') && document.getElementById('prov-model').value || '').trim(),
     };
     if (!cfg.key) {
       // fall back to saved key for the matching base url
@@ -1247,7 +1257,17 @@ if (provTest) provTest.addEventListener('click', async () => {
     if (result) result.textContent = '测试中...';
     const r = await ML.providerTest(cfg);
     if (r && r.ok) {
-      result.textContent = '连接成功。可用模型：' + ((r.models || []).join('、') || '（列表为空）');
+      const models = r.models || [];
+      let msg = '连接成功。可用模型：' + (models.join('、') || '（列表为空）');
+      // A reachable endpoint with a wrong model id fails only later at chat
+      // time. Warn here so "测试连接" actually predicts whether THIS config works.
+      if (cfg.model && models.length && !models.some((m) =>
+        m === cfg.model || m.endsWith('/' + cfg.model) || cfg.model.endsWith('/' + m))) {
+        msg += '\n⚠ 填写的模型「' + cfg.model + '」不在上述列表中，聊天时可能 404。请改用列表里的 ID。';
+      } else if (cfg.model && !models.length) {
+        msg += '\n（模型列表为空，无法校验「' + cfg.model + '」是否存在）';
+      }
+      if (result) result.textContent = msg;
     } else result.textContent = '连接失败：' + ((r && r.error) || '未知错误');
   } catch (e) { if (result) result.textContent = '测试失败：' + e.message; }
 });
@@ -1271,51 +1291,80 @@ function renderKbDocs(docs) {
   if (!docs.length) return;
   const head = document.createElement('div');
   head.className = 'wp-section-title';
-  head.textContent = '已入库文档';
+  head.textContent = '已入库文档（' + docs.length + '）';
   box.appendChild(head);
-  docs.forEach((d) => {
-    const row = document.createElement('div');
-    row.className = 'kb-doc-row';
-    const name = document.createElement('span');
-    name.className = 'kb-doc-name';
-    name.textContent = '📄 ' + (d.name || '未命名') + ' (' + (d.chunks || 0) + ' 段)';
-    name.title = d.name || '';
-    const inspect = document.createElement('button');
-    inspect.className = 'secondary-btn small-btn';
-    inspect.textContent = '分段';
-    inspect.addEventListener('click', async () => {
-      try {
-        const r = await ML.kbInspect(d.id);
-        if (!r || !r.ok) { showToast((r && r.error) || '分段读取失败'); return; }
-        const target = document.getElementById('kb-test-result');
-        if (target) {
-          target.innerHTML = '';
-          const h = document.createElement('div');
-          h.className = 'wp-section-title';
-          h.textContent = (r.name || d.name || '文档') + ' 的分段（' + ((r.chunks || []).length) + '）';
-          target.appendChild(h);
-          (r.chunks || []).slice(0, 20).forEach((c) => {
-            const item = document.createElement('div');
-            item.className = 'kb-match';
-            item.textContent = '#' + (c.index + 1) + ' · ' + String(c.text || '').slice(0, 160);
-            target.appendChild(item);
-          });
-        }
-      } catch (e) { showToast(t('chat.error') + e.message); }
+  const PAGE = 20;
+  let shown = 0;
+  const moreBtn = document.createElement('button');
+  moreBtn.className = 'secondary-btn small-btn';
+  moreBtn.style.margin = '6px 0';
+  const renderMore = () => {
+    const next = docs.slice(shown, shown + PAGE);
+    next.forEach((d) => {
+      const row = document.createElement('div');
+      row.className = 'kb-doc-row';
+      const name = document.createElement('span');
+      name.className = 'kb-doc-name';
+      name.textContent = '📄 ' + (d.name || '未命名') + ' (' + (d.chunks || 0) + ' 段)';
+      name.title = d.name || '';
+      const inspect = document.createElement('button');
+      inspect.className = 'secondary-btn small-btn';
+      inspect.textContent = '分段';
+      inspect.addEventListener('click', async () => {
+        try {
+          const r = await ML.kbInspect(d.id);
+          if (!r || !r.ok) { showToast((r && r.error) || '分段读取失败'); return; }
+          const target = document.getElementById('kb-test-result');
+          if (target) {
+            target.innerHTML = '';
+            const h = document.createElement('div');
+            h.className = 'wp-section-title';
+            const all = r.chunks || [];
+            h.textContent = (r.name || d.name || '文档') + ' 的分段（共 ' + all.length + '）';
+            target.appendChild(h);
+            // Show every chunk (paged), never a silent 20-item cut.
+            let cs = 0;
+            const cMore = document.createElement('button');
+            cMore.className = 'secondary-btn small-btn';
+            cMore.style.margin = '6px 0';
+            const renderChunks = () => {
+              all.slice(cs, cs + 30).forEach((c) => {
+                const item = document.createElement('div');
+                item.className = 'kb-match';
+                item.textContent = '#' + (c.index + 1) + ' · ' + String(c.text || '').slice(0, 200);
+                target.insertBefore(item, cMore);
+              });
+              cs = Math.min(cs + 30, all.length);
+              cMore.textContent = cs >= all.length ? '已显示全部 ' + all.length + ' 段' : ('显示更多（' + cs + '/' + all.length + '）');
+              cMore.disabled = cs >= all.length;
+            };
+            cMore.addEventListener('click', renderChunks);
+            target.appendChild(cMore);
+            renderChunks();
+          }
+        } catch (e) { showToast(t('chat.error') + e.message); }
+      });
+      const del = document.createElement('button');
+      del.className = 'secondary-btn small-btn';
+      del.textContent = '删除';
+      del.addEventListener('click', async () => {
+        if (!confirm('从知识库移除「' + (d.name || '此文档') + '」？')) return;
+        try { await ML.kbRemove(d.id); showToast('已移除'); refreshKbStats(); }
+        catch (e) { showToast(t('chat.error') + e.message); }
+      });
+      row.appendChild(name);
+      row.appendChild(inspect);
+      row.appendChild(del);
+      box.insertBefore(row, moreBtn);
     });
-    const del = document.createElement('button');
-    del.className = 'secondary-btn small-btn';
-    del.textContent = '删除';
-    del.addEventListener('click', async () => {
-      if (!confirm('从知识库移除「' + (d.name || '此文档') + '」？')) return;
-      try { await ML.kbRemove(d.id); showToast('已移除'); refreshKbStats(); }
-      catch (e) { showToast(t('chat.error') + e.message); }
-    });
-    row.appendChild(name);
-    row.appendChild(inspect);
-    row.appendChild(del);
-    box.appendChild(row);
-  });
+    shown = Math.min(shown + PAGE, docs.length);
+    moreBtn.textContent = shown >= docs.length ? ('已显示全部 ' + docs.length + ' 份') : ('显示更多（' + shown + '/' + docs.length + '）');
+    moreBtn.disabled = shown >= docs.length;
+    if (docs.length <= PAGE) moreBtn.style.display = 'none';
+  };
+  moreBtn.addEventListener('click', renderMore);
+  box.appendChild(moreBtn);
+  renderMore();
 }
 if (ML.kbStats) refreshKbStats();
 
@@ -1338,7 +1387,16 @@ if (kbTestBtn) kbTestBtn.addEventListener('click', async () => {
     matches.forEach((m) => {
       const item = document.createElement('div');
       item.className = 'kb-match';
-      item.textContent = '[' + m.score + '] ' + m.name;
+      const head = document.createElement('div');
+      head.textContent = '[' + m.score + '] ' + m.name + (m.index != null ? '  #' + (m.index + 1) : '');
+      head.style.fontWeight = '600';
+      const body = document.createElement('div');
+      body.className = 'kb-match-text';
+      body.style.opacity = '0.85';
+      body.style.marginTop = '2px';
+      body.textContent = String(m.text || '').slice(0, 200) || '(无正文预览)';
+      item.appendChild(head);
+      item.appendChild(body);
       result.appendChild(item);
     });
   } catch (e) { result.textContent = '检索失败：' + e.message; }
@@ -1359,11 +1417,16 @@ if (kbAdd) kbAdd.addEventListener('click', async () => {
 });
 const kbClearBtn = document.getElementById('kb-clear');
 if (kbClearBtn) kbClearBtn.addEventListener('click', async () => {
+  // Destructive + irreversible: require an explicit confirm, matching the
+  // per-document delete button right above it.
+  if (!confirm('清空整个知识库？所有已入库文档和分段都会被删除，且无法恢复。')) return;
   try {
     await ML.kbClear();
     refreshKbStats();
     const result = document.getElementById('kb-result');
     if (result) result.textContent = '知识库已清空';
+    const tr = document.getElementById('kb-test-result');
+    if (tr) tr.innerHTML = '';
   } catch (_) {}
 });
 
@@ -1385,8 +1448,16 @@ document.getElementById('settings-save-network').addEventListener('click', async
   const settings = await ML.loadSettings();
   settings.proxy = el.settingsProxy.value.trim();
   settings.conflict = el.settingsConflict.value;
-  settings.concurrent = Number(el.settingsConcurrent.value);
-  settings.downloadThreads = el.settingsThreads ? Number(el.settingsThreads.value) : 8;
+  // Keep the renderer's queue limit identical to main.js's accepted range.
+  // 0 used to make runningDownloads < maxConcurrent false forever.
+  const clamp = (v, lo, hi, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : fallback;
+  };
+  settings.concurrent = clamp(el.settingsConcurrent.value, 1, 8, 2);
+  settings.downloadThreads = clamp(el.settingsThreads ? el.settingsThreads.value : 8, 1, 16, 8);
+  el.settingsConcurrent.value = String(settings.concurrent);
+  if (el.settingsThreads) el.settingsThreads.value = String(settings.downloadThreads);
   maxConcurrent = settings.concurrent;
   const ok = await ML.saveSettings(settings);
   pumpDownloadQueue();
@@ -1982,8 +2053,11 @@ let maxConcurrent = 2;           // configurable via settings
 function pumpDownloadQueue() {
   while (runningDownloads < maxConcurrent && downloadQueue.length > 0) {
     const job = downloadQueue.shift();
-    // Skip cancelled tasks (record removed, or status flipped to cancelled while queued)
-    if (!state.downloads[job.task.id] || state.downloads[job.task.id].status === 'cancelled') continue;
+    // Skip cancelled/paused tasks (record removed, status flipped while
+    // queued). Pausing a still-queued task used to leave it in the queue and
+    // it started downloading anyway as soon as a slot freed up.
+    const rec = state.downloads[job.task.id];
+    if (!rec || rec.status === 'cancelled' || rec.status === 'paused') continue;
     runningDownloads++;
     runDownload(job.task, job.d).finally(() => {
       runningDownloads--;
@@ -1999,6 +2073,7 @@ function enqueueDownload(task, d) {
 }
 
 async function runDownload(task, d) {
+  d.started = true; // a live main-process controller now exists
   renderDownloadQueue();
   showToast('开始下载：' + d.name);
   const result = task.url ? await ML.downloadUrl(task) : await ML.downloadStart(task);
@@ -2007,8 +2082,14 @@ async function runDownload(task, d) {
   if (result.ok) {
     cur.status = 'done';
     cur.loaded = cur.total || cur.loaded;
+    if (result.verification && result.verification.length) {
+      const bad = result.verification.filter((v) => !v.ok);
+      cur.verify = bad.length ? 'mismatch' : 'ok';
+      cur.verifyDetail = result.verification;
+    }
     if (result.skipped) showToast('文件已存在，跳过：' + d.name);
     else showToast('下载完成：' + d.name);
+    if (cur.verify === 'mismatch') showToast('警告：' + d.name + ' 的 SHA256 与源站不一致，请重新下载');
     try { if (document.hidden && ML.notifyDownloadDone) ML.notifyDownloadDone(d.name); } catch (_) {}
     if (!state.folders.includes(task.destDir)) {
       state.folders.push(task.destDir);
@@ -2079,7 +2160,10 @@ function renderDownloadQueue() {
     let statusText = d.status;
     if (d.status === 'downloading') {
       statusText = `${formatSize(d.loaded)} / ${d.total ? formatSize(d.total) : '?'}  ${d.speed ? formatSize(d.speed) + '/s' : ''}`;
-    } else if (d.status === 'done') statusText = '完成 · ' + formatSize(d.loaded);
+    } else if (d.status === 'done') {
+      statusText = '完成 · ' + formatSize(d.loaded) +
+        (d.verify === 'ok' ? ' · ✓ SHA256 已校验' : d.verify === 'mismatch' ? ' · ✗ 校验失败（建议重下）' : '');
+    }
     else if (d.status === 'error') statusText = '失败：' + (d.error || '未知错误');
     else if (d.status === 'pending') statusText = '准备中...';
     else if (d.status === 'cancelled') statusText = '已取消';
@@ -2105,7 +2189,15 @@ function renderDownloadQueue() {
           d.status = 'cancelled';
           renderDownloadQueue();
         }
-        else if (act === 'pause') { await ML.downloadPause(d.id); d.status = 'paused'; renderDownloadQueue(); }
+        else if (act === 'pause') {
+          await ML.downloadPause(d.id);
+          d.status = 'paused';
+          // A paused-but-queued job must leave the scheduler queue too, or it
+          // starts downloading anyway when a concurrency slot frees up.
+          const qj = downloadQueue.findIndex(j => j.task && j.task.id === d.id);
+          if (qj !== -1) downloadQueue.splice(qj, 1);
+          renderDownloadQueue();
+        }
         else if (act === 'resume') {
           if (d.restored || !d.task) {
             // Restored task has no live main-process controller — start a fresh download (resumes from .part)
@@ -2115,6 +2207,11 @@ function renderDownloadQueue() {
             state.downloads[newId] = nd;
             delete state.downloads[d.id];
             enqueueDownload(newTask, nd);
+          } else if (!d.started) {
+            // Paused while still queued: no controller exists to resume, so
+            // re-enqueue the job through the scheduler instead.
+            d.status = 'pending';
+            enqueueDownload(d.task, d);
           } else {
             await ML.downloadResume(d.id); d.status = 'downloading'; renderDownloadQueue();
           }
@@ -2143,6 +2240,17 @@ ML.onDownloadProgress((p) => {
   const d = state.downloads[p.id];
   if (!d) return;
   if (d.status === 'paused' && p.status === 'downloading') return; // keep paused UI state
+  // Integrity check ticks are advisory: keep the download at 100% and show a
+  // separate label instead of flipping status to an unknown "verifying" value.
+  if (p.status === 'verifying' || p.status === 'verified') {
+    d.verifyStatus = p.status;
+    const node0 = (function () { for (const c of el.downloadQueue.children) if (c.dataset && c.dataset.id === p.id) return c; return null; })();
+    if (node0) {
+      const se = node0.querySelector('.dl-item-status');
+      if (se) se.textContent = p.status === 'verifying' ? '校验完整性中（' + (p.name || '') + '）...' : (p.ok ? '✓ 校验通过' : '✗ 校验失败');
+    }
+    return;
+  }
   d.status = p.status;
   d.loaded = p.loaded || 0;
   d.total = p.total || d.total;
@@ -2183,6 +2291,11 @@ window.addEventListener('beforeunload', () => {
       payload.workNote = noteState.pendingPayload;
       noteState.pendingPayload = null;
     }
+    // The download queue lives behind a 1.5s debounce that progress ticks keep
+    // pushing back; without an explicit flush it was lost on every close.
+    if (saveDownloadsTimer) { clearTimeout(saveDownloadsTimer); saveDownloadsTimer = null; }
+    saveDownloadsFirstAt = 0;
+    payload.downloads = Object.values(state.downloads);
     ML.flushState(payload);
   } catch (_) { /* best effort; never block window close */ }
 });
@@ -2239,11 +2352,21 @@ window.addEventListener('beforeunload', () => {
 
 // Debounced persistence of unfinished download tasks
 let saveDownloadsTimer = null;
+let saveDownloadsFirstAt = 0;
 function persistDownloads() {
+  const now = Date.now();
+  if (!saveDownloadsFirstAt) saveDownloadsFirstAt = now;
   if (saveDownloadsTimer) clearTimeout(saveDownloadsTimer);
-  saveDownloadsTimer = setTimeout(() => {
-    try { ML.saveDownloads(Object.values(state.downloads)); } catch (e) { /* ignore */ }
-  }, 1500);
+  // Progress ticks arrive every ~400ms and used to reset this timer forever,
+  // so the queue was never persisted during an active download. Force a flush
+  // once the write has been deferred past the max wait.
+  const maxWaitReached = now - saveDownloadsFirstAt >= 5000;
+  saveDownloadsTimer = setTimeout(flushDownloadsNow, maxWaitReached ? 0 : 1500);
+}
+function flushDownloadsNow() {
+  if (saveDownloadsTimer) { clearTimeout(saveDownloadsTimer); saveDownloadsTimer = null; }
+  saveDownloadsFirstAt = 0;
+  try { ML.saveDownloads(Object.values(state.downloads)); } catch (e) { /* ignore */ }
 }
 
 // ============================================================
@@ -2451,7 +2574,14 @@ function renderHistoryMessages() {
     if (w) el.chatMessages.appendChild(w);
     return;
   }
-  chatState.history.forEach((m) => appendChatMessage(m.role, m.content));
+  chatState.history.forEach((m) => {
+    const bubble = appendChatMessage(m.role, m.content);
+    // Replay web-search sources that were captured when the answer was made.
+    // appendChatMessage returns the bubble node itself.
+    if (m.role === 'assistant' && Array.isArray(m.sources) && m.sources.length && bubble) {
+      attachSearchSources(bubble, m.sources);
+    }
+  });
   el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
 }
 
@@ -2461,8 +2591,7 @@ function renderChatSessions() {
   box.innerHTML = '';
   const sorted = chatState.sessions
     .slice()
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-    .slice(0, 12);
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (!sorted.length) {
     const empty = document.createElement('div');
     empty.className = 'chat-session-empty';
@@ -2470,29 +2599,51 @@ function renderChatSessions() {
     box.appendChild(empty);
     return;
   }
-  sorted.forEach((s) => {
-    const row = document.createElement('div');
-    row.className = 'chat-session' + (s.id === chatState.activeSessionId ? ' active' : '');
-
-    const title = document.createElement('button');
-    title.className = 'chat-session-title';
-    title.textContent = s.title || (t('chat.new') || '新对话');
-    title.title = title.textContent;
-    title.addEventListener('click', () => switchSession(s.id));
-
-    const del = document.createElement('button');
-    del.className = 'chat-session-del';
-    del.textContent = '×';
-    del.title = t('chat.sessionDeleted');
-    del.addEventListener('click', (e) => {
-      e.stopPropagation();
-      deleteSession(s.id);
-    });
-
-    row.appendChild(title);
-    row.appendChild(del);
-    box.appendChild(row);
+  // Show 12 at first, with an explicit "show more" — the main process keeps
+  // up to 100 sessions, so silently slicing to 12 made older chats vanish.
+  const PAGE = 12;
+  let shown = Math.min(PAGE, sorted.length);
+  const moreBtn = document.createElement('button');
+  moreBtn.className = 'secondary-btn small-btn';
+  moreBtn.style.margin = '6px 4px';
+  moreBtn.addEventListener('click', () => {
+    shown = Math.min(shown + PAGE, sorted.length);
+    renderSlice();
   });
+  const renderSlice = () => {
+    box.innerHTML = '';
+    sorted.slice(0, shown).forEach((s) => {
+      const row = document.createElement('div');
+      row.className = 'chat-session' + (s.id === chatState.activeSessionId ? ' active' : '');
+
+      const title = document.createElement('button');
+      title.className = 'chat-session-title';
+      title.textContent = s.title || (t('chat.new') || '新对话');
+      title.title = title.textContent;
+      title.addEventListener('click', () => switchSession(s.id));
+
+      const del = document.createElement('button');
+      del.className = 'chat-session-del';
+      del.textContent = '×';
+      del.title = t('chat.sessionDeleted');
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        deleteSession(s.id);
+      });
+
+      row.appendChild(title);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+    if (sorted.length > PAGE) {
+      moreBtn.textContent = shown >= sorted.length
+        ? ('已显示全部 ' + sorted.length + ' 个会话')
+        : ('显示更多（' + shown + '/' + sorted.length + '）');
+      moreBtn.disabled = shown >= sorted.length;
+      box.appendChild(moreBtn);
+    }
+  };
+  renderSlice();
 }
 
 function switchSession(id) {
@@ -2544,7 +2695,7 @@ function deleteSession(id) {
 
 // System context assembled from work mode + attached files. It is injected as
 // a temporary first message, so it never pollutes the saved chat history.
-function buildWorkContext(searchEnabled) {
+function buildWorkContext(searchEnabled, userText) {
   const parts = [];
   const modeSelect = document.getElementById('chat-mode');
   const mode = (modeSelect && modeSelect.value) || chatState.mode || 'general';
@@ -2552,28 +2703,27 @@ function buildWorkContext(searchEnabled) {
   const modePrompt = WORK_MODES[mode];
   if (modePrompt) parts.push(modePrompt);
 
-  // Tool-use protocol. The local model writes a marker, the app executes it,
-  // feeds the real result back, and the model continues. No fake claims.
-  const tools = [
-    '你能调用工具。需要实时资料或要操作电脑时，在回答里只写下面的标记，系统会自动执行并把真实结果返回给你，然后你依据结果继续回答。禁止编造执行结果，禁止说"已执行"除非收到返回的工具结果。',
-    '每次最多调用 2 个工具。标记必须单独一行，不要放进代码块。',
-  ];
-  if (searchEnabled) {
-    tools.push('[[SEARCH:搜索词]] 联网搜索实时资料。涉及新闻、价格、显卡/手机规格、天气、软件版本等时效性问题时必须使用，不能凭记忆回答。搜索词里只能放通用的公开查询关键词，严禁把用户文件、剪贴板、本地路径或任何隐私内容写进搜索词——这些内容会通过搜索引擎发到外网。');
-  } else {
-    tools.push('用户未开启联网，不能搜索；遇到时效性内容就明确说不知道。');
+  // Tool protocol is added ONLY when the current message asks for a tool.
+  // A persistent ~270-token manual cost 0.5-2s of prefill before "你好" even
+  // on a CUDA 4B model. Bare chat now pays zero prefill for tools it won't use.
+  const latest = String(userText || '');
+  const wantsTool = /\[\[(ACTION|SCRIPT):|移动|复制|打开|启动|下载|搜|搜索|运行|执行|读取|写入|保存|创建|剪贴板|系统信息|文件|文件夹|网页|网址|应用|软件|电脑/i.test(latest);
+  const tools = [];
+  if (wantsTool) {
+    tools.push(
+      '你能调用工具。需要操作电脑时，在回答里只写工具标记（单独一行，最多2个），系统执行后把真实结果返回，再据此继续回答。没收到结果不要说已执行。',
+      '动作：[[ACTION:key|参数]]。key：open_app, open_url, open_path, list_dir, read_file, write_file, move_file, copy_file, run_script, system_info, clipboard_write, download_software。',
+      '用户目录：' + ((ML && ML.paths && ML.paths.home) || '') + '；桌面：' + ((ML && ML.paths && ML.paths.desktop) || '') + '；下载：' + ((ML && ML.paths && ML.paths.downloads) || '') + '。用户说桌面/下载时展开成这里的完整路径。',
+      '移动/复制：[[ACTION:move_file|C:\\源\\文件 -> D:\\目标目录]]；copy_file 同格式但保留源文件。用户说移动文件时就用它，不要回答无法移动。用户只说名字、没给扩展名时直接写名字即可，程序会自动匹配 .lnk/.txt 等常见扩展名。',
+      '写文件：[[DOC:完整路径]]正文[[/DOC]] 后接 [[ACTION:write_file|完整路径]]。脚本：[[SCRIPT:PowerShell]]。'
+    );
   }
-  tools.push(
-    '[[ACTION:open_app|notepad]] 打开应用（notepad/calc/explorer/edge/chrome/code/settings/taskmgr）',
-    '[[ACTION:open_url|https://...]] 打开网页；[[ACTION:open_path|完整路径]] 打开文件或文件夹',
-    '[[ACTION:list_dir|路径]] 列出目录文件（路径留空表示用户目录）',
-    '[[ACTION:read_file|完整路径]] 读取文本文件内容；[[ACTION:clipboard_write|内容]] 写入剪贴板',
-    '[[ACTION:system_info]] 查看电脑配置',
-    '[[ACTION:write_file|完整路径]] 把生成好的完整文档内容保存到本地文件（会弹窗让用户确认位置）。内容必须用 [[DOC:完整路径]] 包裹后放在标记前面，例如：\\n[[DOC:C:\\Users\\我\\报告.md]]\\n报告的完整正文写在这里\\n[[/DOC]]\\n[[ACTION:write_file|C:\\Users\\我\\报告.md]]。DOC 标记单独一行，路径要和 write_file 的路径一致。不要只写标记不带 DOC 内容，否则会存成空文件。',
-    '[[SCRIPT:PowerShell脚本]] 运行脚本操作电脑。执行前会弹窗让用户确认，用 Write-Output 输出结果。示例：[[SCRIPT:Get-ChildItem $env:USERPROFILE\\Desktop | Select-Object -First 20 Name]]',
-    '[[ACTION:download_software|7zip]] 下载常用软件（7zip/vscode/chrome/firefox/vlc/notepadpp/git/python/ollama/etcher/audacity/mailmaster）'
-  );
-  parts.push(tools.join('\n'));
+  if (searchEnabled) {
+    tools.push('联网搜索：[[SEARCH:通用关键词]]。禁止把本地路径、文件名、文件或剪贴板内容写进搜索词。');
+  } else if (wantsTool) {
+    tools.push('联网未开启，不能搜索；时效问题直接说不知道。');
+  }
+  if (tools.length) parts.push(tools.join('\n'));
   if (chatState.contextFiles.length) {
     const docs = chatState.contextFiles
       .map((f) => '【文件：' + f.name + '】\n' + f.content + (f.truncated ? '\n（内容已截断，只能看到前一部分）' : ''))
@@ -2651,17 +2801,21 @@ async function attachContextFiles() {
   await ingestContextPaths(picked.files.map((f) => f.path));
 }
 
-async function exportChat(format, historyOverride) {
+async function exportChat(format, historyOverride, rawMarkdown) {
   // Callers that export something other than the current conversation (e.g.
   // a note) pass an explicit history. Never mutate chatState.history or call
   // syncCurrentSession in that case: doing so used to overwrite the current
   // session's title/messages with the exported stand-in.
+  // rawMarkdown exports a document as-is: no "# ModelLodge Chat" header and
+  // no "## 我 / ## AI" role headings (note export used to fake a chat pair,
+  // so every exported note was littered with role headers).
   const history = Array.isArray(historyOverride) ? historyOverride : null;
-  const source = history || chatState.history;
-  if (!source.length) { showToast(t('chat.sessionEmpty')); return; }
-  if (!history) syncCurrentSession();
+  const raw = typeof rawMarkdown === 'string' ? rawMarkdown : null;
+  const source = history || (raw === null ? chatState.history : null);
+  if (raw === null && (!source || !source.length)) { showToast(t('chat.sessionEmpty')); return; }
+  if (!history && raw === null) syncCurrentSession();
   const fmt = format || 'md';
-  const md = [
+  const md = raw !== null ? raw : [
     '# ModelLodge ' + (t('chat.title') || 'Chat'),
     '',
     t('chat.export') + ': ' + new Date().toLocaleString(),
@@ -2880,13 +3034,36 @@ function initNotesUI() {
   const title = document.getElementById('note-title');
   if (title) title.addEventListener('input', () => saveCurrentNote(false));
   const exportBtn = document.getElementById('note-export');
-  if (exportBtn) exportBtn.addEventListener('click', () => {
-    const editor = document.getElementById('note-editor');
-    const title = document.getElementById('note-title');
-    const content = '# ' + ((title && title.value) || '笔记') + '\n\n' + ((editor && editor.value) || '');
-    // Export the note as its own document without ever touching chatState.history.
-    exportChat('md', [{ role: 'user', content: '笔记导出' }, { role: 'assistant', content: content }]);
-  });
+  const noteMenu = document.getElementById('note-export-menu');
+  if (exportBtn && noteMenu) {
+    exportBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      noteMenu.classList.toggle('hidden');
+    });
+    noteMenu.querySelectorAll('button[data-format]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        noteMenu.classList.add('hidden');
+        const editor = document.getElementById('note-editor');
+        const title = document.getElementById('note-title');
+        const heading = (title && title.value) || '笔记';
+        const body = (editor && editor.value) || '';
+        // Export the note as its own document (title as heading), without
+        // faking a user/assistant chat pair and without touching chatState.
+        const content = '# ' + heading + '\n\n' + body;
+        exportChat(b.getAttribute('data-format'), null, content);
+      });
+    });
+    document.addEventListener('click', () => noteMenu.classList.add('hidden'));
+  } else if (exportBtn) {
+    // Fallback if the menu markup is missing: keep the old Markdown-only path.
+    exportBtn.addEventListener('click', () => {
+      const editor = document.getElementById('note-editor');
+      const title = document.getElementById('note-title');
+      const content = '# ' + ((title && title.value) || '笔记') + '\n\n' + ((editor && editor.value) || '');
+      exportChat('md', null, content);
+    });
+  }
 }
 
 function applyWelcomePrompt(action) {
@@ -3119,57 +3296,61 @@ async function runtimeOptsFor(model) {
   if (el.modelCheckBadge) el.modelCheckBadge.classList.toggle('hidden', !profile);
 
   const gpu = discreteGpu() || state.gpus[0];
-  let ctx = profile && profile.ctx ? Number(profile.ctx) : (Number(el.chatCtx.value) || 4096);
-  let gpuLayers = profile ? (Number(profile.gpuLayers) || 0) : 0;
-  if (profile && profile.backendPreference && el.chatBackendPref && !el.chatBackendPref.dataset.touched) {
-    el.chatBackendPref.value = profile.backendPreference;
-  }
-  if (profile && profile.ctx && el.chatCtx && !el.chatCtx.dataset.touched) {
-    el.chatCtx.value = String(profile.ctx);
-  }
-  if (profile) {
-    return {
-      ctx, gpuLayers,
-      backendPreference: (el.chatBackendPref && el.chatBackendPref.value) || profile.backendPreference || 'auto',
-      timeout: 300000,
-    };
-  }
-  // Use the CURRENT free VRAM, not the card's nominal size: another app may
-  // already be holding several GB, which is exactly what causes lazy OOM.
-  let freeMB = 0;
-  try {
-    const vu = await ML.vramUsage();
-    if (vu && vu.ok && vu.gpus && vu.gpus[0]) freeMB = vu.gpus[0].freeMB || 0;
-  } catch (_) { /* fall back to total VRAM */ }
-  if (ML.engineSuggest) {
-    try {
-      const sc = await ML.engineSuggest(0, gpu ? gpu.vramMB : 0, freeMB);
-      if (sc && sc.ctx && el.chatCtx && !el.chatCtx.dataset.touched
-        && [...el.chatCtx.options].some((o) => o.value === String(sc.ctx))) ctx = sc.ctx;
-    } catch (_) {}
-  }
-  if (el.chatGpu && el.chatGpu.checked) {
-    const choice = el.chatNgl ? el.chatNgl.value : 'auto';
-    if (choice === 'auto') {
-      let s = null;
-      try { s = await ML.engineSuggest(model.size || 0, gpu ? gpu.vramMB : 0, freeMB); } catch (_) {}
-      gpuLayers = s && s.gpuLayers != null ? s.gpuLayers : 50;
-    } else {
-      gpuLayers = Number(choice) || 0;
+  const ctxTouched = !!(el.chatCtx && el.chatCtx.dataset.touched);
+  const backendTouched = !!(el.chatBackendPref && el.chatBackendPref.dataset.touched);
+  const gpuEnabled = !!(el.chatGpu && el.chatGpu.checked);
+
+  // Explicit user edits win over a health-check profile. The old code only
+  // used `touched` to change what the select DISPLAYED, then returned the
+  // profile value anyway — the user's setting silently did nothing.
+  let ctx = ctxTouched ? (Number(el.chatCtx.value) || 4096) : 0;
+  let gpuLayers = gpuEnabled ? null : 0;
+  let backend = backendTouched ? el.chatBackendPref.value : '';
+
+  if (!ctx || gpuLayers === null || !backend) {
+    if (!ctx && profile && profile.ctx) ctx = Number(profile.ctx);
+    if (!backend && profile && profile.backendPreference) backend = profile.backendPreference;
+    // Only need live VRAM when neither profile nor an explicit layer choice exists.
+    const nglChoice = el.chatNgl ? el.chatNgl.value : 'auto';
+    const needSuggest = gpuLayers === null && (nglChoice === 'auto' || !profile);
+    let freeMB = 0;
+    if (needSuggest) {
+      try {
+        const vu = await ML.vramUsage();
+        if (vu && vu.ok && vu.gpus && vu.gpus[0]) freeMB = vu.gpus[0].freeMB || 0;
+      } catch (_) {}
+    }
+    if (!ctx && ML.engineSuggest) {
+      try {
+        const sc = await ML.engineSuggest(0, gpu ? gpu.vramMB : 0, freeMB);
+        if (sc && sc.ctx && el.chatCtx && [...el.chatCtx.options].some((o) => o.value === String(sc.ctx))) ctx = sc.ctx;
+      } catch (_) {}
+    }
+    if (gpuLayers === null) {
+      if (nglChoice !== 'auto') gpuLayers = Number(nglChoice) || 0;
+      else if (profile && profile.gpuLayers != null) gpuLayers = Number(profile.gpuLayers) || 0;
+      else {
+        let s = null;
+        try { s = await ML.engineSuggest(model.size || 0, gpu ? gpu.vramMB : 0, freeMB); } catch (_) {}
+        gpuLayers = s && s.gpuLayers != null ? s.gpuLayers : 50;
+      }
     }
   }
-  return {
-    ctx,
-    gpuLayers,
-    backendPreference: el.chatBackendPref ? el.chatBackendPref.value : 'auto',
-    timeout: 300000,
-  };
+  ctx = ctx || Number(el.chatCtx.value) || 4096;
+  backend = backend || (el.chatBackendPref && el.chatBackendPref.value) || 'auto';
+  if (el.chatCtx && !ctxTouched) el.chatCtx.value = String(ctx);
+  if (el.chatBackendPref && !backendTouched) el.chatBackendPref.value = backend;
+  return { ctx, gpuLayers, backendPreference: backend, timeout: 300000 };
 }
 
 // Turn a raw CUDA OOM from llama-server into an actionable Chinese message.
 function friendlyEngineError(err) {
   const raw = String((err && err.message) || err || '');
   const prefix = t('chat.error');
+  if (/exceed_context_size_error|exceeds the available context size|exceeds.*context size/i.test(raw)) {
+    const ctx = Number(el.chatCtx && el.chatCtx.value) || 2048;
+    return prefix + '上下文超了：当前设为 ' + ctx + ' tokens，这段对话装不下。已自动省略较早消息；若还是报错，把「上下文长度」调到 4096/8192，或点「新建对话」。';
+  }
   if (/cudaMalloc failed|out of memory|failed to allocate CUDA|failed to allocate buffer/i.test(raw)) {
     // cudaMalloc "out of memory" with a *free* GPU is almost always a stuck
     // backend process (stale CUDA context), not real VRAM exhaustion. The
@@ -3210,8 +3391,9 @@ if (el.btnModelCheck) {
     if (!model || !model.path) { showToast('请先选择一个模型'); return; }
     modelCheckRunId += 1;
     modelChecking = true;
-    el.btnModelCheck.disabled = true;
-    el.btnModelCheck.textContent = '体检中...';
+    // Keep the button enabled: it becomes the Cancel control. Disabling it
+    // here made the cancel branch above unreachable.
+    el.btnModelCheck.textContent = '取消体检';
     el.modelCheckReport.classList.remove('hidden');
     el.modelCheckReport.textContent = '正在测试卸载层数与上下文，请稍候（大模型可能需要几分钟）...';
     try {
@@ -3219,7 +3401,7 @@ if (el.btnModelCheck) {
         ML.onModelCheckProgress((p) => {
           if (!p) return;
           const label = p.phase === 'tier' ? ('测试 ' + p.ngl + ' 层（' + p.index + '/' + p.total + '）...')
-            : p.phase === 'tier-done' ? ('  ' + p.ngl + ' 层 → ' + (p.ok ? ('可生成 ' + (p.tps || 0) + ' tok/s') : '失败'))
+            : p.phase === 'tier-done' ? ('  ' + p.ngl + ' 层 → ' + (p.ok ? ('首字 ' + (p.ttftMs || 0) + ' ms · ' + (p.tps || 0) + ' tok/s') : '失败'))
             : p.phase === 'done' ? '完成' : '';
           if (label) el.modelCheckReport.textContent += '\n' + label;
         });
@@ -3229,12 +3411,16 @@ if (el.btnModelCheck) {
         backendPreference: el.chatBackendPref ? el.chatBackendPref.value : 'auto',
         maxNgl: 99,
       }, modelCheckRunId);
-      if (!r || !r.ok) { el.modelCheckReport.textContent = '体检失败：' + ((r && r.error) || '未知错误'); return; }
+      if (!r || !r.ok) {
+        const msg = (r && (r.message || r.error)) || '未知错误';
+        el.modelCheckReport.textContent = (/取消/.test(msg) ? '体检已取消' : '体检失败：') + ( /取消/.test(msg) ? '' : msg);
+        return;
+      }
       const rep = r.report;
       const lines = ['【体检报告】' + (rep.name || '')];
       (rep.tiers || []).forEach((t) => {
         lines.push('  请求 ' + t.requested + ' 层 → 实际 ' + (t.actual ? t.actual.gpuLayers : '?') + ' 层 / ctx ' + (t.actual ? t.actual.ctx : '?')
-          + (t.ok ? ('  ✓ ' + (t.tps || 0) + ' tok/s') : '  ✗ 失败'));
+          + (t.ok ? ('  ✓ 首字 ' + (t.ttftMs || 0) + ' ms · ' + (t.tps || 0) + ' tok/s') : '  ✗ 失败'));
       });
       lines.push(rep.message || '');
       if (rep.ok && rep.profile && ML.modelProfileSave) {
@@ -3511,6 +3697,52 @@ function renderChatModelSelect() {
 
 // ---------- 对话 ----------
 
+// Re-ask the same user turn. Keep history strictly before that turn, remove
+// the stale assistant DOM (and anything after it), then let sendChatMessage
+// rebuild the request with a fresh epoch/reqId.
+function regenerateFromBubble(bubble) {
+  if (chatState.streaming) { showToast(t('chat.busy')); return; }
+  const wrap = bubble && bubble.closest ? bubble.closest('.chat-msg') : null;
+  if (!wrap) return;
+  const userWrap = wrap.previousElementSibling;
+  const userBubble = userWrap && userWrap.classList.contains('user') ? userWrap.querySelector('.chat-bubble') : null;
+  const userText = userBubble ? (userBubble.dataset.raw || userBubble.textContent || '').trim() : '';
+  if (!userText) { showToast('找不到对应的提问'); return; }
+  // Locate the user turn by DOM order, not by text: the same question asked
+  // twice made text matching pick the wrong history entry (the later one), so
+  // regenerating an earlier turn cut the wrong slice of history.
+  let userCount = 0;
+  let node = el.chatMessages.firstElementChild;
+  while (node) {
+    if (node.classList && node.classList.contains('user')) {
+      userCount++;
+      if (node === userWrap) break;
+    }
+    node = node.nextElementSibling;
+  }
+  let seen = 0;
+  let idx = -1;
+  for (let i = 0; i < chatState.history.length; i++) {
+    if (chatState.history[i].role === 'user') {
+      seen++;
+      if (seen === userCount) { idx = i; break; }
+    }
+  }
+  if (idx < 0) {
+    // Fallback: text match, then drop the tail only as a last resort.
+    for (let i = chatState.history.length - 1; i >= 0; i--) {
+      if (chatState.history[i].role === 'user' && String(chatState.history[i].content).trim() === userText) { idx = i; break; }
+    }
+  }
+  chatState.history = idx >= 0 ? chatState.history.slice(0, idx) : chatState.history.slice(0, -1);
+  while (wrap.nextElementSibling) wrap.nextElementSibling.remove();
+  wrap.remove();
+  el.chatInput.value = userText;
+  persistSessions();
+  renderChatSessions();
+  sendChatMessage();
+}
+
 function appendChatMessage(role, content, isError) {
   const welcome = el.chatMessages.querySelector('.chat-welcome');
   if (welcome) welcome.remove();
@@ -3541,6 +3773,12 @@ function appendChatMessage(role, content, isError) {
     saveNoteBtn.title = '把这条回答保存为笔记（可在笔记页编辑/导出）';
     saveNoteBtn.addEventListener('click', () => saveMessageAsNote(bubble.dataset.raw || content || ''));
     actions.appendChild(saveNoteBtn);
+    const regenBtn = document.createElement('button');
+    regenBtn.className = 'chat-msg-copy';
+    regenBtn.textContent = '↻ 重新生成';
+    regenBtn.title = '用同一句问题重新回答，会丢弃这条及其之后的对话';
+    regenBtn.addEventListener('click', () => regenerateFromBubble(bubble));
+    actions.appendChild(regenBtn);
     wrap.appendChild(actions);
   }
   el.chatMessages.appendChild(wrap);
@@ -3610,9 +3848,10 @@ function attachSearchSources(bubble, results) {
   bubble.parentElement.appendChild(box);
 }
 
-// Turn [[ACTION:key|param]] markers in an answer into confirmable action cards.
-// The marker text is stripped from the visible answer; execution only happens
-// when the user clicks the card's button.
+// Render an assistant bubble. Markers are normally stripped and executed by
+// the tool loop before we get here (with native confirm dialogs). If any
+// [[ACTION:]] markers survive (old history, or a path that skipped the tool
+// loop), show them as clickable cards so the user can still run them manually.
 function renderAssistantContent(bubble, raw) {
   // Keep the authoritative Markdown source on the bubble. After rich rendering
   // the DOM only holds visible text (tables lose their pipes, code fences,
@@ -3627,14 +3866,17 @@ function renderAssistantContent(bubble, raw) {
   const clean = String(raw || '').replace(re, '').trim();
   // Rich rendering: tables / headings / lists / code must be visible, not raw
   // pipe-and-mark strings. Markdown.render escapes all model text first.
+  const pendingHint = actions.length
+    ? '下面是待执行的操作，点「执行」后才会真正运行：'
+    : '';
   if (window.Markdown) {
     bubble.innerHTML = clean
       ? Markdown.render(clean)
-      : (actions.length ? esc('已准备好下面的操作，点「执行」后才会真正运行：') : esc(t('chat.emptyReply') || ''));
+      : (actions.length ? esc(pendingHint) : esc(t('chat.emptyReply') || ''));
     bubble.classList.add('chat-md');
   } else {
     bubble.textContent = clean || (actions.length
-      ? '已准备好下面的操作，点「执行」后才会真正运行：'
+      ? pendingHint
       : (t('chat.emptyReply') || ''));
   }
 
@@ -3644,7 +3886,10 @@ function renderAssistantContent(bubble, raw) {
 
   const LABELS = {
     open_app: '打开应用', open_url: '打开网页', open_path: '打开文件或文件夹',
-    create_file: '创建文本文件', system_info: '查看电脑配置',
+    list_dir: '列出目录', read_file: '读取文件', system_info: '查看电脑配置',
+    write_file: '写入文件', create_file: '创建文本文件',
+    move_file: '移动文件', copy_file: '复制文件',
+    run_script: '运行脚本', clipboard_write: '写入剪贴板',
     download_software: '下载软件',
   };
   const APPS = {
@@ -3708,6 +3953,7 @@ let modelTransportOverride = null;
 const MAX_TOOL_ROUNDS = 4;
 const TOOL_LABELS = {
   open_app: '打开应用', open_url: '打开网页', open_path: '打开文件或文件夹',
+  move_file: '移动文件', copy_file: '复制文件',
   list_dir: '列出目录', read_file: '读取文件', system_info: '查看电脑配置',
   clipboard_write: '写入剪贴板', create_file: '创建文本文件',
   write_file: '写入文件', run_script: '运行脚本', download_software: '下载软件',
@@ -3775,14 +4021,17 @@ function addWorkEvent(icon, label, detail, ok) {
 }
 
 function addArtifact(label, resultText) {
-  // Extract a saved-file path from an action result like "已写入：C:\x\y.md".
-  // Paths may contain spaces, so match quoted paths first, then unquoted ones
-  // up to a trailing punctuation boundary (not blanket \s, which truncates).
+  // Extract a saved-file path from an action result like "已写入：C:\x\y.md"
+  // or "已移动：D:\自动点击器.lnk". Also accept UNC shares (\\nas\share\out.md).
+  // Paths may contain spaces: terminate on a hint suffix "（…", end of line,
+  // or punctuation — NOT on the first whitespace (that truncated
+  // "my folder\file.md") and NOT after "（" (that glued "（跨磁盘" onto the path).
   const text = String(resultText || '');
-  const quoted = /"([A-Za-z]:[\\/][^"\r\n]+)"/.exec(text);
-  const m = quoted || /([A-Za-z]:[\\/][^\r\n,;，；]+?)(?:\s|$|[,;，；])/.exec(text);
+  const quoted = /"((?:[A-Za-z]:[\\/]|\\\\)[^"\r\n]+)"/.exec(text);
+  const m = quoted
+    || /((?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*?)(?=\s*（|[,;，；]|$)/.exec(text);
   if (!m) return;
-  const p = m[1].trim().replace(/[.。]+$/, '');
+  const p = m[1].trim().replace(/[.。…]+$/, '');
   const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
   const s = workSession();
   if (!s) return;
@@ -3954,6 +4203,10 @@ async function sendChatMessage() {
   el.chatInput.value = '';
   appendChatMessage('user', text);
   chatState.history.push({ role: 'user', content: text });
+  // Where OUR user turn sits: a stopped/superseded generation must insert its
+  // partial assistant turn right after this index, never at the end (which
+  // may already hold a newer send's messages).
+  const userMsgIndex = chatState.history.length - 1;
   persistSessions();
 
   const bubble = appendChatMessage('assistant', '');
@@ -3987,7 +4240,8 @@ async function sendChatMessage() {
   el.chatStop.classList.remove('hidden');
 
   const sysParts = [];
-  const workCtx = buildWorkContext(searchEnabled);
+  const latestUserText = [...chatState.history].reverse().find((m) => m && m.role === 'user');
+  const workCtx = buildWorkContext(searchEnabled, String((latestUserText && latestUserText.content) || text));
   if (workCtx) sysParts.push(workCtx);
   // Knowledge base retrieval: inject relevant local document chunks for the
   // user's latest question. Purely local, no external embedding service.
@@ -4033,6 +4287,7 @@ async function sendChatMessage() {
   let aborted = false;
   let interrupted = false;
   let myReqId = ''; // last request id this generation issued (for stale guards)
+  let trimNotified = false;
   const allSources = [];
 
   try {
@@ -4053,7 +4308,13 @@ async function sendChatMessage() {
         const opts = {
           temperature: Number(el.chatTemp.value),
           ctx: Number(el.chatCtx.value),
-          maxTokens: 2048,
+          // Document / file-generation turns need room to finish. The main
+          // process further caps this against the remaining context budget.
+          maxTokens: (function () {
+            const u = String(text || '');
+            if (/\[\[DOC:|报告|文档|论文|周报|方案|总结|简历|合同|代码|脚本/.test(u)) return 4096;
+            return 2048;
+          })(),
           thinking: !!(el.chatThinking && el.chatThinking.checked),
           reqId,
         };
@@ -4093,6 +4354,10 @@ async function sendChatMessage() {
         // every subsequent delta was dropped by the strict reqId guard and the
         // new bubble stayed blank. Only clear our own id.
         if (chatState.reqId === myReqId) chatState.reqId = '';
+        if (r && r.trimmed && !trimNotified) {
+          trimNotified = true;
+          showToast('对话过长，已自动省略 ' + r.trimmed + ' 条较早消息');
+        }
         if (!r.ok) { finalError = friendlyEngineError({ message: r.error || t('chat.unknown') }); break; }
         if (r.aborted) {
           aborted = true;
@@ -4111,7 +4376,15 @@ async function sendChatMessage() {
         if (epoch !== chatState.sendEpoch || !chatState.pending) { interrupted = true; break; }
         if (!parsed.calls.length || round === MAX_TOOL_ROUNDS) {
           if (parsed.calls.length) {
-            appendToolLog(wrap, '⏹', '达到工具调用上限', '', '已停止继续调用工具，下面是当前回答', false);
+            const pendingList = parsed.calls
+              .map((c) => (describeTool(c).label || c.key || '操作') + (c.param ? '：' + String(c.param).slice(0, 80) : ''))
+              .join('；');
+            appendToolLog(wrap, '⏹', '达到工具调用上限', pendingList, '已停止继续调用工具，下面是当前回答', false);
+            // parseToolCalls strips [[ACTION:…]] into .clean. Surface what was
+            // dropped, or the answer text silently loses the action the model
+            // just promised ("我会帮你打开… " with nothing after it).
+            finalContent = (finalContent ? finalContent + '\n\n' : '')
+              + '（以下操作因达到工具调用上限未执行：' + pendingList + '）';
           }
           break;
         }
@@ -4124,8 +4397,9 @@ async function sendChatMessage() {
           const res = await executeToolCall(call, searchEnabled);
           resNode.textContent = res.result;
           resNode.classList.toggle('is-error', !res.ok);
-          // Successful file writes become clickable artifacts in the work panel.
-          if (res.ok && call && (call.key === 'write_file' || call.key === 'create_file')) {
+          // Successful file writes / moves become clickable artifacts in the work panel.
+          if (res.ok && call && (call.key === 'write_file' || call.key === 'create_file'
+            || call.key === 'move_file' || call.key === 'copy_file')) {
             addArtifact(TOOL_LABELS[call.key] || '写入文件', res.result || '');
           }
           if (res.results && res.results.length) allSources.push(...res.results);
@@ -4165,10 +4439,20 @@ async function sendChatMessage() {
     // Abort returns authoritative content (engine/chat both return the full
     // buffer). Prefer it over the DOM text so the last flushed delta — which
     // arrived after `streaming` was cleared by Stop — is never lost.
-    const keep = parseToolCalls(finalContent || partial).clean;
-    if (keep && isCurrent) {
-      renderAssistantContent(bubble, keep);
+    // Always leave an assistant turn behind after Stop. Otherwise history
+    // ends with two consecutive user messages and the round cannot be
+    // regenerated; the user had to start a new conversation.
+    const keep = parseToolCalls(finalContent || partial).clean || '（已停止，可点「重新生成」）';
+    // This generation's own bubble: always safe to render, even when stale.
+    renderAssistantContent(bubble, keep);
+    if (isCurrent) {
       chatState.history.push({ role: 'assistant', content: keep });
+    } else if (chatState.history[userMsgIndex] && chatState.history[userMsgIndex].role === 'user') {
+      // Superseded by a newer send before the abort resolved. The partial
+      // answer still belongs right after OUR user turn — skipping it left two
+      // consecutive user messages and broke 「重新生成」 for the stopped turn.
+      chatState.history.splice(userMsgIndex + 1, 0, { role: 'assistant', content: keep });
+      persistSessions();
     }
   } else if (isCurrent) {
     renderAssistantContent(bubble, finalContent);
@@ -4177,7 +4461,15 @@ async function sendChatMessage() {
   // History, persistence and side effects are strictly current-generation only:
   // a stale request must never append text or overwrite the saved session.
   if (isCurrent) {
-    if (allSources.length) attachSearchSources(bubble, allSources);
+    if (allSources.length) {
+      attachSearchSources(bubble, allSources);
+      // Persist sources on the assistant turn so history replay can rebuild
+      // the "参考来源" box. Without this they vanished on session switch.
+      const last = chatState.history[chatState.history.length - 1];
+      if (last && last.role === 'assistant') {
+        last.sources = allSources.map((s) => ({ title: s.title || '', url: s.url || '' }));
+      }
+    }
     persistSessions();
     renderChatSessions();
     el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
@@ -4245,7 +4537,10 @@ el.chatStop.addEventListener('click', async () => {
   // the user could not send anything new ("正在生成中，请先停止").
   chatState.pending = false;
   chatState.streaming = false;
-  chatState.sendEpoch++;          // invalidate the in-flight generation
+  // Do NOT bump sendEpoch here: the epoch exists to stop a STALE generation
+  // from clobbering a NEWER one, and any new send bumps it itself. Bumping on
+  // Stop made the aborted resolve see isCurrent === false, so the half-drawn
+  // answer never entered history (two user turns in a row, 「重新生成」 broken).
   el.chatSend.disabled = false;
   el.chatStop.classList.add('hidden');
   // Kill the actual HTTP request so the model stops generating on the GPU.
@@ -4294,7 +4589,22 @@ el.chatTemp.addEventListener('input', () => {
   el.chatTempVal.textContent = Number(el.chatTemp.value).toFixed(1);
 });
 if (el.chatBackendPref) el.chatBackendPref.addEventListener('change', async () => {
+  // Mark as explicitly edited: without this flag the health-check profile
+  // kept overwriting the user's backend choice on every launch.
+  el.chatBackendPref.dataset.touched = '1';
   try { await ML.saveSettings({ backendPreference: el.chatBackendPref.value }); } catch (_) {}
+  // Switching away from the built-in engine must release the local llama-server
+  // (and its VRAM). Otherwise a 4B model keeps ~4GB locked while the user
+  // chats through Ollama / a cloud provider.
+  const v = el.chatBackendPref.value || '';
+  if (v.indexOf('provider:') === 0 || v === 'ollama' || v === 'lmstudio') {
+    if (chatState.engineRunning) {
+      try { await ML.engineStop(); } catch (_) {}
+      chatState.engineRunning = false;
+      if (el.chatStatus) el.chatStatus.textContent = '本地引擎已释放，当前走外部后端';
+      refreshVram();
+    }
+  }
   await refreshEngineStatus();
 });
 // GPU acceleration should be ON by default: CPU-only inference of a 4B model
@@ -4785,8 +5095,21 @@ async function runToolSearch() {
   const obAddFolder = document.getElementById('onboarding-add-folder');
   if (obAddFolder) obAddFolder.addEventListener('click', async () => {
     if (typeof addFolder === 'function') await addFolder();
+    // Refresh immediately so the model list is ready when they hit "next" —
+    // making the user hunt for a separate refresh button was a dead end.
+    let count = null;
+    try {
+      if (typeof refreshModels === 'function') await refreshModels();
+      count = (state && state.models && state.models.length) || 0;
+    } catch (_) {}
     const res = document.getElementById('onboarding-folder-result');
-    if (res) res.textContent = '文件夹已添加，点「刷新列表」即可看到模型。';
+    if (res) {
+      res.textContent = count == null
+        ? '文件夹已添加。'
+        : (count > 0
+          ? ('文件夹已添加，扫描到 ' + count + ' 个模型。')
+          : '文件夹已添加，暂未扫描到模型文件（可稍后把 .gguf 放进该目录再刷新）。');
+    }
   });
   const obGoDl = document.getElementById('onboarding-go-download');
   if (obGoDl) obGoDl.addEventListener('click', () => {
@@ -4968,4 +5291,260 @@ async function runToolSearch() {
     } catch (e) { showToast('失败：' + e.message); }
     finally { submitBtn.disabled = false; }
   });
+})();
+
+// ---- Local model disk inventory (POLISH v12) ----
+(function initDiskInventory() {
+  const modal = document.getElementById('inventory-modal');
+  if (!modal) return;
+  const summaryEl = document.getElementById('inv-summary');
+  const groupsEl = document.getElementById('inv-groups');
+  const dupEl = document.getElementById('inv-duplicates');
+  const listEl = document.getElementById('inv-list');
+  const refreshBtn = document.getElementById('inv-refresh');
+  const linksEl = document.getElementById('inv-links');
+  const linkManageBtn = document.getElementById('inv-link-manage');
+  let lastResult = null;
+
+  const ADVICE_TEXT = {
+    fits: { label: '显存宽松', cls: 'ok' },
+    tight: { label: '显存吃紧', cls: 'warn' },
+    tooBig: { label: '超出显存', cls: 'bad' },
+    unknown: { label: '未检测显卡', cls: 'muted' },
+  };
+
+  function closeInventory() { modal.classList.add('hidden'); }
+  function openInventory() {
+    modal.classList.remove('hidden');
+    renderInventory();
+    renderLinks();
+  }
+
+  // ---- Shared links (one file, many runners) ----
+  async function renderLinks() {
+    if (!linksEl) return;
+    let r;
+    try { r = await ML.modelLinkList(); } catch (e) { r = { ok: false }; }
+    const links = (r && r.links) || [];
+    if (!links.length) {
+      linksEl.innerHTML = '<div class="inv-link-empty">还没有共用链接。点模型行右侧的「共用」把它链接到 Ollama / LM Studio 等运行器目录。</div>';
+      return;
+    }
+    linksEl.innerHTML = links.map((l, i) =>
+      '<div class="inv-link-row">' +
+        '<code title="' + esc(l.src) + '">' + esc(pathBasename(l.src)) + '</code>' +
+        '<span class="inv-link-arrow">→</span>' +
+        '<code title="' + esc(l.linkPath) + '">' + esc(l.linkPath) + '</code>' +
+        '<span class="inv-link-tag">' + esc(l.method || '') + (l.exists ? '' : ' · 失效') + '</span>' +
+        '<button class="inv-link-undo" data-idx="' + i + '" title="撤销链接（不删除源模型）">撤销</button>' +
+      '</div>').join('');
+    linksEl.querySelectorAll('.inv-link-undo').forEach((b) => {
+      b.addEventListener('click', () => undoLink(links[Number(b.getAttribute('data-idx'))].linkPath));
+    });
+  }
+  function pathBasename(p) {
+    return String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
+  }
+  async function undoLink(linkPath) {
+    if (!window.confirm('撤销这条共用链接？\n\n' + linkPath + '\n\n源模型文件不会被删除。')) return;
+    try {
+      const r = await ML.modelLinkUndo(linkPath);
+      if (r && r.ok) { showToast('已撤销链接，源模型保留'); renderLinks(); }
+      else showToast('撤销失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) { showToast('失败：' + e.message); }
+  }
+  async function shareModel(idx) {
+    const f = lastResult && lastResult.files && lastResult.files[idx];
+    if (!f) return;
+    let destDir = null;
+    // Offer detected runner directories first, then a custom folder picker.
+    let dirs = [];
+    try { const rr = await ML.modelLinkRunners(); dirs = (rr && rr.dirs) || []; } catch (_) {}
+    const choices = dirs.map((d) => d.runner + ': ' + d.dir);
+    const picked = window.prompt(
+      '把这份模型链接到哪个运行器目录？\n\n' +
+      (choices.length ? '检测到：\n' + choices.map((c, i) => (i + 1) + '. ' + c).join('\n') + '\n\n' : '') +
+      '输入上面的序号，或直接粘贴一个目标目录路径（也可以留空后自己选择文件夹）：',
+      choices.length ? '1' : ''
+    );
+    if (picked === null) return;
+    const n = Number(picked.trim());
+    if (choices.length && Number.isInteger(n) && n >= 1 && n <= choices.length) {
+      destDir = dirs[n - 1].dir;
+    } else if (picked.trim()) {
+      destDir = picked.trim();
+    } else {
+      destDir = await ML.modelLinkPickDir();
+    }
+    if (!destDir) return;
+    try {
+      const r = await ML.modelLinkCreate(f.path, destDir);
+      if (r && r.ok) {
+        showToast((r.already ? '链接已存在：' : (r.method === 'hardlink' ? '硬链接已创建（不额外占盘）：' : '符号链接已创建：')) + pathBasename(r.linkPath));
+        renderLinks();
+      } else showToast('共用失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) { showToast('失败：' + e.message); }
+  }
+
+  async function renderInventory() {
+    if (!summaryEl) return;
+    summaryEl.textContent = '扫描中...';
+    if (groupsEl) groupsEl.innerHTML = '';
+    if (dupEl) dupEl.innerHTML = '';
+    if (listEl) listEl.innerHTML = '';
+    const candidates = (state.models || []).map((m) => ({
+      path: m.path, meta: m.meta, type: m.type, origin: m.origin,
+    }));
+    let r;
+    try { r = await ML.inventoryBuild(candidates, state.gpus || []); }
+    catch (e) { r = { ok: false, error: e.message }; }
+    if (!r || !r.ok) {
+      summaryEl.textContent = '扫描失败：' + ((r && r.error) || '未知错误');
+      return;
+    }
+    lastResult = r;
+    const t = r.totals || {};
+    summaryEl.innerHTML = [
+      '<span>共 <b>' + (t.count || 0) + '</b> 个模型文件</span>',
+      '<span>占用 <b>' + formatSize(t.bytes) + '</b></span>',
+      '<span>疑似重复可省 <b>' + formatSize(t.duplicateBytes) + '</b></span>',
+      t.vramBytes ? '<span>最大显存 ' + formatSize(t.vramBytes) + '</span>' : '',
+    ].filter(Boolean).join('<span class="inv-sep">·</span>');
+
+    if (groupsEl) {
+      groupsEl.innerHTML = (r.groups || []).map((g) =>
+        '<div class="inv-group"><span class="inv-root">' + esc(g.root) + '</span>' +
+        '<span>' + g.count + ' 个 · ' + formatSize(g.bytes) + '</span></div>'
+      ).join('');
+    }
+
+    if (dupEl) {
+      const dups = r.duplicates || [];
+      dupEl.innerHTML = dups.length
+        ? '<div class="inv-dup-title">疑似重复（同名同大小，删除前请自行核对内容）</div>' +
+          dups.map((d) => '<div class="inv-dup-row">' +
+            d.paths.map((p) => '<code title="' + esc(p) + '">' + esc(p) + '</code>').join('') +
+            '</div>').join('')
+        : '';
+    }
+
+    if (listEl) {
+      const files = r.files || [];
+      if (!files.length) {
+        listEl.innerHTML = '<div class="inv-empty">配置目录里没有找到模型文件。请先在设置里添加模型文件夹。</div>';
+      } else {
+        listEl.innerHTML = files.map((f, i) => {
+          const a = ADVICE_TEXT[f.advice] || ADVICE_TEXT.unknown;
+          return '<div class="inv-row">' +
+            '<div class="inv-row-main">' +
+              '<div class="inv-name" title="' + esc(f.path) + '">' + esc(f.name) + '</div>' +
+              '<div class="inv-meta">' + formatSize(f.size) + ' · ' + esc(f.root) +
+                ' · ' + esc(f.dir) + ' · 修改于 ' + formatDate(f.modified) +
+                (f.quantization ? ' · ' + esc(f.quantization) : '') + '</div>' +
+            '</div>' +
+            '<span class="inv-advice ' + a.cls + '">' + a.label + '</span>' +
+            '<button class="inv-share" data-idx="' + i + '" title="链接到运行器目录（不复制文件）">共用</button>' +
+            '<button class="inv-trash" data-idx="' + i + '" title="移入回收站（可恢复）">移入回收站</button>' +
+          '</div>';
+        }).join('');
+        listEl.querySelectorAll('.inv-trash').forEach((btn) => {
+          btn.addEventListener('click', () => onTrash(Number(btn.getAttribute('data-idx'))));
+        });
+        listEl.querySelectorAll('.inv-share').forEach((btn) => {
+          btn.addEventListener('click', () => shareModel(Number(btn.getAttribute('data-idx'))));
+        });
+      }
+    }
+  }
+
+  async function onTrash(idx) {
+    const f = lastResult && lastResult.files && lastResult.files[idx];
+    if (!f) return;
+    if (!window.confirm('确定把下面的文件移入回收站吗？\n\n' + f.path + '\n\n此操作可从系统回收站恢复。')) return;
+    try {
+      const r = await ML.inventoryTrash(f.path);
+      if (r && r.ok) { showToast('已移入回收站：' + f.name); renderInventory(); }
+      else showToast('删除失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) { showToast('失败：' + e.message); }
+  }
+
+  const openBtn = document.getElementById('btn-inventory');
+  if (openBtn) openBtn.addEventListener('click', openInventory);
+  const closeBtn = document.getElementById('inventory-close');
+  if (closeBtn) closeBtn.addEventListener('click', closeInventory);
+  const doneBtn = document.getElementById('inventory-done');
+  if (doneBtn) doneBtn.addEventListener('click', closeInventory);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeInventory(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeInventory();
+  });
+  if (refreshBtn) refreshBtn.addEventListener('click', renderInventory);
+  if (linkManageBtn) linkManageBtn.addEventListener('click', renderLinks);
+  window.openInventory = openInventory;
+})();
+
+// ---- Local benchmark board (POLISH v13) ----
+(function initBenchmark() {
+  const modal = document.getElementById('benchmark-modal');
+  if (!modal) return;
+  const listEl = document.getElementById('bm-list');
+  const vramEl = document.getElementById('bm-vram');
+  let sortKey = 'tps';
+  let rows = [];
+
+  function openBoard() { modal.classList.remove('hidden'); renderBoard(); }
+  function closeBoard() { modal.classList.add('hidden'); }
+
+  async function renderVram() {
+    if (!vramEl) return;
+    try {
+      const v = await ML.vramUsage();
+      if (v && v.totalMB) {
+        vramEl.innerHTML = '<span>显存 <b>' + Math.round(v.usedMB) + ' / ' + Math.round(v.totalMB) + ' MB</b></span>' +
+          '<span class="inv-sep">·</span><span>空闲 <b>' + Math.round(v.freeMB) + ' MB</b></span>' +
+          (typeof v.util === 'number' ? '<span class="inv-sep">·</span><span>占用 <b>' + Math.round(v.util) + '%</b></span>' : '') +
+          '<span class="inv-sep">·</span><span>' + esc(v.name || 'GPU') + '</span>';
+      } else vramEl.textContent = '未检测到支持 nvidia-smi 的显卡（跑分榜仍可查看 CPU / Vulkan 成绩）';
+    } catch (_) { vramEl.textContent = '显存占用暂不可用'; }
+  }
+
+  async function renderBoard() {
+    if (!listEl) return;
+    listEl.innerHTML = '<div class="inv-empty">加载中...</div>';
+    let r;
+    try { r = await ML.modelProfileBoard(); } catch (e) { r = { ok: false }; }
+    rows = (r && r.rows) || [];
+    renderVram();
+    if (!rows.length) {
+      listEl.innerHTML = '<div class="inv-empty">还没有体检成绩。到模型库给任意模型点「模型体检」，跑完后成绩会出现在这里。</div>';
+      return;
+    }
+    rows.sort((a, b) => sortKey === 'ttft'
+      ? (a.ttftMs || Infinity) - (b.ttftMs || Infinity)
+      : (b.tps || 0) - (a.tps || 0));
+    listEl.innerHTML = rows.map((x, i) =>
+      '<div class="bm-row">' +
+        '<div class="bm-name" title="' + esc(x.modelPath) + '"><span class="bm-rank">' + (i + 1) + '</span>' + esc(x.name) + (x.exists ? '' : ' <span class="bm-missing">已移动</span>') + '</div>' +
+        '<div class="bm-tps">' + (x.tps ? x.tps + ' <small>tok/s</small>' : '—') + '</div>' +
+        '<div class="bm-ttft">' + (x.ttftMs ? Math.round(x.ttftMs) + ' <small>ms</small>' : '—') + '</div>' +
+        '<div class="bm-tier">' + esc(x.gpuLayers + ' 层') + (x.ctx ? ' / ' + x.ctx : '') + '</div>' +
+        '<div class="bm-time">' + (x.probedAt ? formatDate(x.probedAt) : '—') + '</div>' +
+      '</div>').join('');
+  }
+
+  const openBtn = document.getElementById('btn-benchmark');
+  if (openBtn) openBtn.addEventListener('click', openBoard);
+  const closeBtn = document.getElementById('benchmark-close');
+  if (closeBtn) closeBtn.addEventListener('click', closeBoard);
+  const doneBtn = document.getElementById('benchmark-done');
+  if (doneBtn) doneBtn.addEventListener('click', closeBoard);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeBoard(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeBoard();
+  });
+  const sortTps = document.getElementById('bm-sort-tps');
+  if (sortTps) sortTps.addEventListener('click', () => { sortKey = 'tps'; renderBoard(); });
+  const sortTtft = document.getElementById('bm-sort-ttft');
+  if (sortTtft) sortTtft.addEventListener('click', () => { sortKey = 'ttft'; renderBoard(); });
+  window.openBenchmark = openBoard;
 })();
