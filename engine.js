@@ -72,9 +72,11 @@ function bundledEngineDir() {
 // Without them llama-server.exe exits with 0xC0000135 (STATUS_DLL_NOT_FOUND).
 function hasCudaRuntime(dir) {
   if (!dir) return false;
+  // A partial CUDA runtime (e.g. only cudart) passes the old .some() check,
+  // then llama-server dies with 0xC0000135. Require the full matching set.
   return [12, 13, 11].some((v) =>
     ['cudart64_' + v + '.dll', 'cublas64_' + v + '.dll', 'cublasLt64_' + v + '.dll']
-      .some((f) => fs.existsSync(path.join(dir, f))));
+      .every((f) => fs.existsSync(path.join(dir, f))));
 }
 
 function cudaVendorDirs() {
@@ -183,7 +185,17 @@ function cudaCandidates() {
       }
     } catch (e) { /* ignore */ }
   }
-  out.sort((a, b) => b.score - a.score);
+  // Prefer the newest CUDA build among equal ranks. fs.readdirSync returns
+  // names alphabetically, so "2.50.0" used to win over "2.83.0" forever and
+  // the app could silently run an old, slower llama.cpp backend.
+  // Parse the version from the leaf directory name only: the full path may
+  // contain unrelated numbers ("...\v2\backends\llama-cuda-2.83.0"), which
+  // used to make versionRank read garbage from the parent path.
+  const versionRank = (dir) => {
+    const m = path.basename(String(dir)).match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+    return m ? (Number(m[1]) * 10000) + (Number(m[2]) * 100) + Number(m[3] || 0) : 0;
+  };
+  out.sort((a, b) => (b.score - a.score) || (versionRank(b.dir) - versionRank(a.dir)));
   return out;
 }
 
@@ -334,6 +346,18 @@ const startingByKey = new Map();
 // in-loop check, so Stop still works.
 let startQueue = Promise.resolve();
 let startGeneration = 0;
+// The in-flight llama-server (spawned but not yet healthy). stopEngine must
+// be able to kill it: before `running` exists, Stop only bumped the
+// generation and the process itself kept loading in the background.
+let startingProc = null;
+// Isolated probe engines (model check). A probe never touches the global
+// `running` slot, so the health check can no longer kill or replace the
+// engine the chat is using.
+const probeProcs = new Map();
+// Ownership token per spawned engine. startEngine returns it; stopEngine can
+// be scoped with { onlyRunSeq } so e.g. model-check never kills a different
+// caller's engine (chat) that replaced or adopted it mid-probe.
+let runSeqCounter = 0;
 
 function engineLogWarn(message) {
   try { require('./logger').warn(message); } catch (_) { /* audit scripts */ }
@@ -410,7 +434,10 @@ async function pickEngine(preference, wantGpu) {
       // Refuse CUDA 12 on ancient drivers (<525) — it would fail to load
       // cublasLt/cudart with 0xC0000135. Fall through to Vulkan / CPU.
       const driverMajorNum = driverMajor(await nvidiaDriverVersion());
-      if (!driverMajorNum || driverMajorNum >= 525) {
+      // Our downloadable CUDA 12.8 component pack needs 570+; third-party
+      // CUDA 12 backends still work from 525. Unknown drivers get one try.
+      const min = cuda[0] && cuda[0].bundled ? 570 : 525;
+      if (!driverMajorNum || driverMajorNum >= min) {
         const best = cuda[0];
         return {
           exe: best.exe,
@@ -457,7 +484,9 @@ async function pickEngine(preference, wantGpu) {
 // A CUDA out-of-memory failure. The exact wording varies between llama.cpp
 // builds and CUDA versions, so match the stable parts of the message.
 function isCudaOom(text) {
-  return /cudaMalloc failed|out of memory|cudaErrorMemoryAllocation|std::bad_alloc|(?:failed|unable) to allocate[^\r\n]{0,80}buffer/i.test(String(text || ''));
+  // Include CUDA DLL/driver mismatches, not just OOM: otherwise a broken
+  // CUDA runtime fails outright and never falls back to Vulkan/CPU.
+  return /cudaMalloc failed|out of memory|cudaErrorMemoryAllocation|std::bad_alloc|(?:failed|unable) to allocate[^\r\n]{0,80}buffer|0xC0000135|STATUS_DLL_NOT_FOUND|no kernel image|cudaError|failed to load library|cudart64|cublas/i.test(String(text || ''));
 }
 
 // Conservative default context length. Use *free* VRAM when the caller has it
@@ -511,8 +540,21 @@ async function startEngine(modelPath, opts = {}) {
   // `running` and replace it correctly.
   if (opts && opts._internal) return doStartEngine(modelPath, opts);
   const preference = opts.backendPreference || 'auto';
-  const key = String(modelPath) + '|' + preference;
-  if (startingByKey.has(key)) return startingByKey.get(key);
+  // The dedupe key must include the tuning: with only modelPath|preference a
+  // model check and a chat asked for the same model shared ONE start promise,
+  // so the check ended up holding the chat's engine token and stopped the
+  // chat's engine when it finished.
+  const key = [
+    opts._probe ? 'probe' : 'chat', String(modelPath), preference,
+    Number(opts.ctx) || 4096, Number(opts.gpuLayers) || 0,
+    opts.kvCacheType || '', opts.draftModel || '',
+    Number(opts.parallel) || 1, opts.flashAttn ? 1 : 0,
+    Number(opts.threads) || 0, opts.mmproj || '',
+  ].join('|');
+  if (startingByKey.has(key)) {
+    // Joiner: the engine belongs to whoever started it first.
+    return startingByKey.get(key).then((r) => (r && r.ok ? { ...r, borrowed: true } : r));
+  }
   const generation = startGeneration;
   const run = () => doStartEngine(modelPath, { ...opts, _generation: generation });
   const queued = startQueue.then(run, run);
@@ -539,6 +581,9 @@ async function doStartEngine(modelPath, opts = {}) {
     return { ok: false, error: '模型文件不存在或无法访问' };
   }
   const preference = opts.backendPreference || 'auto';
+  // Allocate the run token up front: a caller that gives up while the model
+  // is still loading must be able to cancel exactly this start.
+  const runSeq = ++runSeqCounter;
   const attempt = Number(opts._attempt) || 0;
   const ctx = Number(opts.ctx) || 4096;
   const gpuLayers = Number(opts.gpuLayers) || 0;
@@ -551,16 +596,26 @@ async function doStartEngine(modelPath, opts = {}) {
   const threads = Math.max(0, Math.min(64, Number(opts.threads) || 0));
   const mmproj = typeof opts.mmproj === 'string' && opts.mmproj && fs.existsSync(opts.mmproj)
     ? opts.mmproj : '';
-  const tuningKey = [kvType, draftModel, parallel, flashAttn, threads, mmproj].join('|');
+  // ctx and -ngl are user-visible settings: reusing a server that ignored a
+  // changed value made the UI lie. Include them in the reuse identity.
+  const tuningKey = [ctx, gpuLayers, kvType, draftModel, parallel, flashAttn, threads, mmproj].join('|');
 
-  if (running) {
+  // A probe (model check) must never reuse, replace or kill the engine the
+  // chat is using: it gets its own process on its own port.
+  const isProbe = !!opts._probe;
+  if (running && !isProbe) {
     // Compare the user's backend *preference*, not the resolved backend:
     // 'auto' resolves to cuda/vulkan/cpu, so the old check never matched and
     // reloaded an identical model on every chat switch (seconds of warmup).
     if (running.model === modelPath && running.preference === preference && running.tuningKey === tuningKey) {
+      // The run token identifies the PROCESS, not the caller. Handing out a
+      // new token on every reuse let a model-check probe "adopt" the chat
+      // engine and later kill it with a scoped stop. Reuse therefore keeps the
+      // original token and reports `borrowed`: the caller must not stop it.
       return {
-        ok: true, port: running.port, reused: true, backend: running.backend,
+        ok: true, port: running.port, reused: true, borrowed: true, backend: running.backend,
         label: running.label, gpuLayers: running.gpuLayers || 0, ctx: running.ctx || ctx,
+        runSeq: running.runSeq,
       };
     }
     // Replacing a different running model must NOT bump the generation token:
@@ -619,6 +674,9 @@ async function doStartEngine(modelPath, opts = {}) {
   } catch (e) {
     return { ok: false, error: '引擎启动失败：' + e.message };
   }
+  startingProc = proc;
+  proc.__mlRunSeq = runSeq;
+  if (isProbe) probeProcs.set(runSeq, { proc, port, model: modelPath, startedAt: Date.now() });
 
   let log = '';
   let spawnError = null;
@@ -638,6 +696,8 @@ async function doStartEngine(modelPath, opts = {}) {
     if (proc.__mlStopped) return; // intentionally stopped/replaced
     if (myGeneration >= 0 && myGeneration !== startGeneration) return; // cancelled by Stop
     if (running && running.proc === proc) return; // healthy-handler owns this one
+    if (startingProc === proc) startingProc = null; // never leave a dead proc in the slot
+    if (isProbe) probeProcs.delete(runSeq);
     startupExited = true;
     const reason = '引擎启动中退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
     engineLogWarn(reason);
@@ -650,8 +710,12 @@ async function doStartEngine(modelPath, opts = {}) {
     // handler reported a crash for a process WE just killed on timeout /
     // spawn error — users saw "引擎启动中退出" for a normal retry.
     proc.__mlStopped = true;
+    if (startingProc === proc) startingProc = null;
+    if (isProbe) probeProcs.delete(runSeq);
     try { proc.kill(); } catch (e) {}
-    if (isCudaOom(error) && attempt < 6) {
+    // 7 layer tiers + ctx halving + CPU switch. Counting only attempts used
+    // to make the last two rungs unreachable after six OOM retries.
+    if (isCudaOom(error) && attempt < NGL_LADDER.length + 2) {
       let next = null;
       const lower = nextGpuLayers(gpuLayers);
       if (effectiveLayers > 0 && lower !== null) {
@@ -673,7 +737,7 @@ async function doStartEngine(modelPath, opts = {}) {
         return retried;
       }
     }
-    return { ok: false, error, backend: pick.backend, gpuLayers: effectiveLayers, ctx };
+    return { ok: false, error, backend: pick.backend, gpuLayers: effectiveLayers, ctx, runSeq };
   };
 
   // Shared deadline across the whole OOM ladder: each retry used to get its
@@ -682,8 +746,22 @@ async function doStartEngine(modelPath, opts = {}) {
   let lastErr = '';
   while (Date.now() < deadline) {
     if (myGeneration >= 0 && myGeneration !== startGeneration) {
+      proc.__mlStopped = true;
+      if (startingProc === proc) startingProc = null;
       try { proc.kill(); } catch (e) {}
-      return { ok: false, error: '已取消', cancelled: true };
+      return { ok: false, error: '已取消', cancelled: true, runSeq };
+    }
+    // The caller may cancel while the model is still loading (model-check).
+    // Without this the "取消" button did nothing for up to 4 minutes.
+    if (typeof opts.shouldCancel === 'function') {
+      let cancelled = false;
+      try { cancelled = !!opts.shouldCancel(); } catch (_) { cancelled = false; }
+      if (cancelled) {
+        proc.__mlStopped = true;
+        if (startingProc === proc) startingProc = null;
+        try { proc.kill(); } catch (e) {}
+        return { ok: false, error: '已取消', cancelled: true, runSeq };
+      }
     }
     if (spawnError) {
       return await fail('引擎进程启动失败：' + spawnError.message);
@@ -694,11 +772,32 @@ async function doStartEngine(modelPath, opts = {}) {
     try {
       const r = await httpGet(port, '/health', 1500);
       if (r.status === 200) {
+        // Stop may land while we await /health. Re-check the generation token
+        // BEFORE publishing `running`, otherwise a start the user stopped
+        // resurrects itself as the running engine right after Stop.
+        if (myGeneration >= 0 && myGeneration !== startGeneration) {
+          proc.__mlStopped = true;
+          try { proc.kill(); } catch (e) {}
+          if (startingProc === proc) startingProc = null;
+          return { ok: false, error: '已取消', cancelled: true, runSeq };
+        }
+        if (startingProc === proc) startingProc = null;
+        if (isProbe) {
+          // Publish the probe in its own registry only.
+          probeProcs.set(runSeq, { proc, port, model: modelPath, startedAt: Date.now(), ready: true });
+          proc.once('exit', (code, signal) => { probeProcs.delete(runSeq); });
+          return {
+            ok: true, port, gpu: effectiveLayers > 0, probe: true,
+            backend: pick.backend, label: pick.label, gpuLayers: effectiveLayers, ctx,
+            runSeq,
+          };
+        }
         running = {
           proc, port, model: modelPath, dir: pick.dir, log,
           backend: pick.backend, label: pick.label, accel: pick.accel,
           preference, gpuLayers: effectiveLayers, ctx, tuningKey,
           kvType, draftModel, parallel, flashAttn, threads, mmproj,
+          runSeq: proc.__mlRunSeq,
         };
         // A crashed engine used to leave `running` pointing at a dead port:
         // chat errored and the API gateway proxied to a dead socket forever.
@@ -712,6 +811,7 @@ async function doStartEngine(modelPath, opts = {}) {
         return {
           ok: true, port, gpu: effectiveLayers > 0,
           backend: pick.backend, label: pick.label, gpuLayers: effectiveLayers, ctx,
+          runSeq: proc.__mlRunSeq,
         };
       }
     } catch (e) { lastErr = e.message; }
@@ -721,14 +821,47 @@ async function doStartEngine(modelPath, opts = {}) {
 }
 
 function stopEngine(opts = {}) {
+  // Scoped stop: when the caller passes onlyRunSeq (the token its startEngine
+  // returned), never touch an engine owned by someone else — model-check used
+  // to unconditionally stopEngine() after each tier and killed the chat's
+  // engine that had replaced or adopted it in the meantime.
+  const only = opts && opts.onlyRunSeq != null ? Number(opts.onlyRunSeq) : null;
+  const match = (proc) => !!proc && (only == null || proc.__mlRunSeq === only);
+  // Isolated probe engine (model check): stop only that one.
+  if (only != null && probeProcs.has(only)) {
+    const pr = probeProcs.get(only);
+    probeProcs.delete(only);
+    if (pr && pr.proc) {
+      pr.proc.__mlStopped = true;
+      try { pr.proc.kill(); } catch (e) {}
+    }
+    if (startingProc && startingProc.__mlRunSeq === only) startingProc = null;
+    return { ok: true };
+  }
+  if (only != null && !match(startingProc) && !(running && match(running.proc))) {
+    return { ok: true, skipped: true };
+  }
   // Invalidate any in-flight start. Without the generation bump, a start still
   // polling /health would write `running` again after Stop — the engine appeared
   // to "restart itself" and release the input while still loading.
   // An internal model switch passes _internalReplace: it kills the old process
   // but must keep the new start's generation token valid.
-  if (!opts._internalReplace) startGeneration++;
-  startingByKey.clear();
+  // A SCOPED stop (onlyRunSeq) must NOT touch the global generation: the
+  // model-check probe would otherwise cancel a chat engine that was starting
+  // at the same time. The scoped path cancels its own in-flight spawn by
+  // killing the process below instead.
+  if (!opts._internalReplace && only == null) startGeneration++;
+  if (only == null) startingByKey.clear();
+  // Kill the in-flight spawn too: before it becomes `running`, Stop used to
+  // only bump the generation and the process kept loading (and could still
+  // publish itself if the cancellation check raced with a 200 from /health).
+  if (startingProc && (!running || running.proc !== startingProc) && match(startingProc)) {
+    startingProc.__mlStopped = true;
+    try { startingProc.kill(); } catch (e) {}
+    startingProc = null;
+  }
   if (!running) return { ok: true };
+  if (!match(running.proc)) return { ok: true, skipped: true };
   // Mark an intentional kill so the startup-phase exit handler doesn't report
   // it as a crash (it can no longer rely on the generation bump for switches).
   running.proc.__mlStopped = true;
