@@ -1,6 +1,6 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.5.4-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.5.4) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+[![Version](https://img.shields.io/badge/version-2.6.0-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.0) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
 
 **本地大模型管理器 / Local LLM Model Manager（Windows）——下载、管理、运行 GGUF 模型，并一键变成 OpenAI 兼容 API 后端。**
 
@@ -93,9 +93,9 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 
 ### 主程序
 
-下载 `ModelLodge-Setup-2.5.4.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.5.4 是当前正式版**：全新三栏界面（最左图标栏 + 会话侧栏 + 宽敞聊天区 + 浮动输入框）、真正干活的 AI 工具箱（4 类 14 张任务卡，点一下带模式和提示词直接进对话）、Markdown 真渲染 + 聊天右侧工作面板 + 笔记 + 知识库检索、对话产物导出 Word / Excel / PDF，并完成四轮稳定性与安全加固（引擎并发启动串行化、API 配置竞态与端口重绑修复、下载重定向 SSRF 防护、停止重发竞态隔离、GBK/UTF-16 解码修正等）。从旧版升级的用户请直接装本版。
+下载 `ModelLodge-Setup-2.6.0.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.0 是当前正式版**：在 2.5.4 的全新三栏界面、AI 工具箱、工作台与办公导出之上，做了一轮彻底的正确性清理——启动中点停止能真正杀掉半加载的引擎、模型体检不再影响聊天正在用的引擎、下载「跳过已存在」不再误删文件、API 端口占用不再被误报成「运行中」、停止回答仍可重新生成、笔记导出不再带假的角色标题。从旧版升级的用户请直接装本版。
 
-**此前版本保留的修复**：2.5.1 起升级不再清空配置、配置丢失会自动从磁盘找回模型目录；2.5.2 修好 mmproj 冒充主模型、默认显卡加速、停止后立即发新消息；2.5.3 首字响应提速约 6 倍（Qwen3 默认关闭深度思考，"你好"从 1966ms 降到 319ms，可在左侧勾选「深度思考」开启，思考过程实时显示在可折叠区块）。
+**此前版本保留的修复**：全新三栏界面、AI 工具箱（4 类 14 张任务卡）、Markdown 真渲染 + 工作面板 + 笔记 + 知识库检索、Word/Excel/PDF 导出、四轮稳定性与安全加固；2.5.1 起升级不再清空配置、配置丢失会自动从磁盘找回模型目录；2.5.2 修好 mmproj 冒充主模型、默认显卡加速、停止后立即发新消息；2.5.3 首字响应提速约 6 倍（Qwen3 默认关闭深度思考，"你好"从 1966ms 降到 319ms，可在左侧勾选「深度思考」开启，思考过程实时显示在可折叠区块）。
 
 个人开发者构建，**没有购买代码签名证书**（OV 证书每年需几百到几千元，0 用户阶段暂不投入）。因此 Windows Defender SmartScreen 会显示**「未知发布者 / 此应用可能危害设备」**——这是没签名导致的正常现象，**不是病毒**。处理方式：
 
@@ -108,15 +108,15 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 PowerShell 校验：
 
 ```powershell
-Get-FileHash "ModelLodge-Setup-2.5.4.exe" -Algorithm SHA256
+Get-FileHash "ModelLodge-Setup-2.6.0.exe" -Algorithm SHA256
 ```
 
 | 文件 | 大小（字节） | SHA256（预期值） |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.5.4.exe` | 98,233,476 | `94c732ecf464e4b37ef138a44fdbd5096fcba4eed14782efef2a9809bf6deb06` |
+| `ModelLodge-Setup-2.6.0.exe` | 98,273,845 | `20769fd7da600d59e9d3fbba5b9f694df40ad22727b62ed5c0d24180b4565cd5` |
 | `ModelLodge-CUDA12-Component.zip`（可选） | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
 
-两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.5.4)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
+两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.0)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
 
 ### CUDA 组件包（可选，仅 NVIDIA）
 
