@@ -138,7 +138,10 @@ function exportDocx(filePath, title, markdown) {
 // each one on its own sheet so numeric results stay usable in Excel.
 // Excel sheet names cannot contain \ / ? * [ ] : and are capped at 31 chars.
 function safeSheetName(name, fallback) {
-  return String(name || '').replace(/[\\/?*\[\]:]/g, '_').slice(0, 31) || fallback || 'Sheet';
+  // A trailing apostrophe is rejected by Excel as well -> strip it, otherwise
+  // the exported workbook opens with a 'repair' prompt.
+  const cleaned = String(name || '').replace(/[\\/?*\[\]:]/g, '_').replace(/'+$/, '').trim();
+  return cleaned.slice(0, 31) || fallback || 'Sheet';
 }
 
 function exportXlsx(filePath, title, markdown) {
