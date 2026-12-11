@@ -34,7 +34,17 @@
     s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => label);
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    // Restore protected spans last (links before inline code).
+    // Upgrade web citations [s1][s12] -> compact clickable superscript chips
+    // BEFORE restoring links. Previously cite replacement ran after link
+    // restore, so a URL containing "[s1]" (e.g. a wiki path) had a <sup>
+    // injected into its href, breaking the link. Links are held as \u0000Ln
+    // placeholders at this point, so only prose citations are touched.
+    // Code spans are still \u0000Cn placeholders, so a literal "[s1]" inside
+    // backticks stays untouched. The authoritative raw text still holds
+    // "[sN]" for copy/export (dataset.raw).
+    s = s.replace(/\[(s\d{1,3})\]/gi, (m, id) => (
+      '<sup class="md-cite" data-cite="' + id.toLowerCase() + '" title="查看参考来源">' + id.replace(/^s/i, '') + '</sup>'
+    ));
     s = s.replace(/\u0000L(\d+)\u0000/g, (m, n) => links[Number(n)] || '');
     s = s.replace(/\u0000C(\d+)\u0000/g, (m, n) => codes[Number(n)] || '');
     return s;
