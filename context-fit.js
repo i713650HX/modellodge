@@ -21,11 +21,44 @@ function estimateTokens(value) {
 // dropped the user's request, which produced 400s or nonsensical answers.
 function clipContent(value, budget) {
   if (Array.isArray(value)) {
-    return value.map((part) => {
-      if (part && part.type === 'image_url') return part;
+    const isImg = (p) => !!(p && p.type === 'image_url');
+    const allImages = value.filter(isImg);
+    // Images cost a fixed 512 tokens each (see estimateTokens). The old code
+    // trimmed text against the FULL budget and kept every image, so six images
+    // plus "trimmed" text still overflowed n_ctx and the engine returned 400.
+    // Drop images from the FRONT until the rest fits — the question image is
+    // normally the last one attached.
+    let keepImages = allImages.length;
+    while (keepImages > 0 && keepImages * 512 + 64 > budget) keepImages--;
+    const dropBefore = allImages.length - keepImages;
+    const texts = value.filter((p) => !isImg(p));
+    const textTokens = texts.reduce((n, p) => n + estimateTokens(p && p.text), 0);
+    const textBudget = Math.max(64, budget - keepImages * 512);
+    let seenImg = 0;
+    const out = [];
+    for (const part of value) {
+      if (isImg(part)) {
+        if (seenImg++ < dropBefore) continue;
+        out.push(part);
+        continue;
+      }
       const text = String((part && part.text) || '');
-      return { ...part, text: estimateTokens(text) > budget ? clipContent(text, budget) : text };
-    });
+      const share = textTokens > 0
+        ? Math.max(64, Math.floor(textBudget * estimateTokens(text) / textTokens))
+        : textBudget;
+      out.push({ ...part, text: estimateTokens(text) > share ? clipContent(text, share) : text });
+    }
+    // Proportional clipping is approximate; shave text until the whole
+    // multimodal message genuinely fits the requested budget.
+    for (let guard = 0; guard < 5 && estimateTokens(out) > budget; guard++) {
+      for (const part of out) {
+        if (part && !isImg(part) && part.text) {
+          const s = String(part.text);
+          part.text = '（已裁剪）\n' + s.slice(-Math.max(20, Math.floor(s.length / 2)));
+        }
+      }
+    }
+    return out;
   }
   const s = String(value == null ? '' : value);
   const tokens = estimateTokens(s);
