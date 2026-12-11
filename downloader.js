@@ -662,6 +662,7 @@ async function downloadFile(task, onProgress) {
   try {
     fs.mkdirSync(destDir, { recursive: true });
 
+    let skippedCount = 0;
     for (const p of planned) {
       if (ctrl.cancelled) return { ok: false, cancelled: true };
       const useMulti = Number(p.threads) > 1 && !p.invalidName;
@@ -671,6 +672,7 @@ async function downloadFile(task, onProgress) {
           total: groupTotalKnown ? groupTotal : (total || groupTotal), speed, stalled: false });
       }, addLoaded);
       if (!res.ok) return res;
+      if (res.skipped) skippedCount++;
     }
 
     // Integrity check. A mismatch is a FAILED download, not a warning: the
@@ -701,6 +703,10 @@ async function downloadFile(task, onProgress) {
     return {
       ok: true, path: planned[0].destPath,
       files: planned.map((p) => p.destPath), verification,
+      // Only call the WHOLE task "skipped" when every file was already there.
+      // One skipped file out of three must still say "download complete" so
+      // the user knows the newly fetched files actually landed.
+      skipped: skippedCount === planned.length && skippedCount > 0,
     };
   } finally {
     if (activeDownloads.get(id) === ctrl) activeDownloads.delete(id);
@@ -765,11 +771,24 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
   // Look for ANY leftover segment (older runs may have used a larger n).
   const straySeg = (i) => fs.existsSync(partPath + '.seg' + i);
   const hasSegments = Array.from({ length: 32 }, (_, i) => straySeg(i)).some(Boolean);
+  // 'skip' must honor the existing file even when a FAILED overwrite left a
+  // .part/.seg behind. The old guard required !partPath, so switching the
+  // conflict policy to skip resumed the stale partial and the final rename
+  // replaced the very file the user asked to keep.
+  if (fs.existsSync(destPath) && conflict !== 'overwrite') {
+    try { fs.unlinkSync(partPath); } catch (e) { /* ignore */ }
+    for (let i = 0; i < 32; i++) { try { fs.unlinkSync(partPath + '.seg' + i); } catch (e) { /* ignore */ } }
+    try { fs.unlinkSync(partPath + '.segmeta'); } catch (e) { /* ignore */ }
+    setBase(fs.statSync(destPath).size);
+    return { ok: true, skipped: true };
+  }
   if (fs.existsSync(destPath) && !fs.existsSync(partPath) && !hasSegments) {
     const localSize = fs.statSync(destPath).size;
     if (localSize === total) {
       if (conflict === 'overwrite') {
-        try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+        // Keep the old file until the NEW download finishes: the final
+        // renameSync(partPath, destPath) replaces it atomically on Windows.
+        // Deleting here lost the only good copy when the download failed.
       } else {
         // setBase already folded localSize into groupLoaded; a second
         // onProgress(localSize,...) here double-counted the skipped file.
@@ -777,7 +796,9 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
         return { ok: true, skipped: true };
       }
     } else if (conflict === 'overwrite') {
-      try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+      // Keep the old file until the NEW download finishes: the final
+      // renameSync(partPath, destPath) replaces it atomically on Windows.
+      // Deleting here lost the only good copy when the download failed.
     } else {
       // Size mismatch, but 'skip' must NEVER delete what is already on disk.
       setBase(localSize);
@@ -898,7 +919,11 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
               if (written >= len) break;
             }
             await new Promise((ok, bad) => { stream.once('error', bad); stream.end(ok); });
-            finish('ok', { written });
+            // A server may close early after a short body. Reporting 'ok' here
+            // merged a truncated segment into a corrupt model. Short writes
+            // are retried like stalls so the Range resume can fill the rest.
+            if (written < len) finish('short', { written });
+            else finish('ok', { written });
           } catch (e) {
             try { stream.destroy(); } catch (_) { /* ignore */ }
             finish('error', { error: e });
@@ -967,6 +992,16 @@ async function downloadOneFileMulti(p, ctrl, conflict, onProgress, setBase) {
     throw e;
   }
 
+  // Last line of defence: a segment that streamed short (or a stale .seg from
+  // an older run) must never be renamed into a model file. Without this, a
+  // source with no SHA256 silently produced a truncated GGUF that failed to
+  // load with a cryptic error much later.
+  if (fs.statSync(partPath).size !== total) {
+    try { fs.unlinkSync(partPath); } catch (e) { /* ignore */ }
+    for (const sp of segPaths) { try { fs.unlinkSync(sp); } catch (e) { /* ignore */ } }
+    throw new Error('segmented download size mismatch: expected ' + total + ' bytes');
+  }
+
   fs.renameSync(partPath, destPath);
   try { fs.unlinkSync(metaPath); } catch (e) { /* ignore */ }
   // setBase already added this file's bytes to the group counter; calling
@@ -995,6 +1030,13 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
   const url = p.url;
   const lookup = p.lookup; // pinned IP from SSRF-validated direct URL
 
+  // 'skip' honors the existing file even if a failed overwrite left a .part
+  // behind — otherwise it resumed the stale partial and replaced the file.
+  if (fs.existsSync(destPath) && conflict !== 'overwrite') {
+    try { fs.unlinkSync(partPath); } catch (e) { /* ignore */ }
+    setBase(fs.statSync(destPath).size);
+    return { ok: true, skipped: true };
+  }
   // Existing final file: verify size, then honor conflict policy.
   if (fs.existsSync(destPath) && !fs.existsSync(partPath)) {
     const localSize = fs.statSync(destPath).size;
@@ -1002,7 +1044,9 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
     const valid = remoteSize === null || localSize === remoteSize;
     if (valid) {
       if (conflict === 'overwrite') {
-        try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+        // Keep the old file until the NEW download finishes: the final
+        // renameSync(partPath, destPath) replaces it atomically on Windows.
+        // Deleting here lost the only good copy when the download failed.
       } else {
         // setBase already folded localSize into groupLoaded; a second
         // onProgress(localSize,...) here double-counted the skipped file.
@@ -1010,7 +1054,9 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
         return { ok: true, skipped: true };
       }
     } else if (conflict === 'overwrite') {
-      try { fs.unlinkSync(destPath); } catch (e) { /* ignore */ }
+      // Keep the old file until the NEW download finishes: the final
+      // renameSync(partPath, destPath) replaces it atomically on Windows.
+      // Deleting here lost the only good copy when the download failed.
     } else {
       // Size mismatch, but 'skip' must NEVER delete what is already on disk.
       setBase(localSize);
@@ -1051,10 +1097,19 @@ async function downloadOneFile(p, ctrl, conflict, onProgress, setBase) {  // set
       // 416 means the server has nothing past our Range. Normally the .part
       // file is complete — finalize it. But if the .part was deleted by an
       // external tool/antivirus, don't statSync a missing file: restart cleanly.
-      if (fs.existsSync(partPath)) {
-        try { fs.renameSync(partPath, destPath); } catch (_) {}
+      let finalized = false;
+      if (fs.existsSync(partPath) && fs.statSync(partPath).size > 0) {
+        // A 416 with a stale/empty .part must NOT be finalized over the old
+        // file. The rename failure used to be swallowed, then the existing
+        // destPath made this branch report success — verifyDownloads then
+        // checked the OLD bytes and the task was falsely marked complete.
+        try { fs.renameSync(partPath, destPath); finalized = true; }
+        catch (e) { throw new Error('无法写入已下载文件（可能被其他程序占用）：' + e.message); }
       }
-      if (fs.existsSync(destPath)) {
+      // Success here means "WE wrote this file", not merely that a file
+      // exists. An empty/missing .part with an old destPath still on disk must
+      // restart from byte 0 instead of claiming the old copy was downloaded.
+      if (finalized && fs.existsSync(destPath)) {
         const sz = fs.statSync(destPath).size;
         setBase(sz);
         return { ok: true };
