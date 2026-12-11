@@ -259,9 +259,17 @@ function stopServer() {
   // `!srv.listening` and never actually waits for the port to be released.
   const closed = new Promise((resolve) => {
     let done = false;
-    const finish = () => { if (!done) { done = true; resolve(); } };
+    let timer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
     srv.once('close', finish);
-    setTimeout(finish, 1500); // never hang on a stubborn keep-alive socket
+    // Stubborn keep-alive socket fallback. Clear it on 'close' so frequent
+    // start/stop cycles don't leave one stray 1.5s timer behind every time.
+    timer = setTimeout(finish, 1500);
   });
   lastServer = { srv, closed };
   try {
