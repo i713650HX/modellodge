@@ -97,6 +97,9 @@ contextBridge.exposeInMainWorld('api', {
   chatSend: (backend, model, messages, opts) => ipcRenderer.invoke('chat-send', backend, model, messages, opts),
   chatAbort: (reqId) => ipcRenderer.invoke('chat-abort', reqId),
   webSearch: (query) => ipcRenderer.invoke('web-search', query),
+  // Rebuilt retrieval/answer pipeline: structured evidence pack + mouth check.
+  research: (query, opts) => ipcRenderer.invoke('research', query, opts || {}),
+  mouthCheck: (answer, evidence, question) => ipcRenderer.invoke('mouth-check', answer, evidence, question),
   chatStartLlama: (modelPath, opts) => ipcRenderer.invoke('chat-start-llama', modelPath, opts),
   chatStartOllama: () => ipcRenderer.invoke('chat-start-ollama'),
   chatRestartOllama: () => ipcRenderer.invoke('chat-restart-ollama'),
@@ -120,6 +123,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // Built-in inference engine (llama.cpp shipped with the app)
   engineDetect: () => ipcRenderer.invoke('engine-detect'),
+  engineStatus: () => ipcRenderer.invoke('engine-status'),
   engineStart: (modelPath, opts) => ipcRenderer.invoke('engine-start', modelPath, opts),
   engineStop: () => ipcRenderer.invoke('engine-stop'),
   engineChat: (messages, opts) => ipcRenderer.invoke('engine-chat', messages, opts),
@@ -144,6 +148,7 @@ contextBridge.exposeInMainWorld('api', {
   curatedModels: (tag, vramGB) => ipcRenderer.invoke('curated-models', tag, vramGB),
   vramUsage: () => ipcRenderer.invoke('vram-usage'),
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),
+  devLogs: (opts) => ipcRenderer.invoke('dev-logs', opts),
   cleanOldEngines: () => ipcRenderer.invoke('clean-old-engines'),
   cudaPackDownload: () => ipcRenderer.invoke('cuda-pack-download'),
   cudaPackStatus: () => ipcRenderer.invoke('cuda-pack-status'),
@@ -175,6 +180,7 @@ contextBridge.exposeInMainWorld('api', {
   crashClear: () => ipcRenderer.invoke('crash-clear'),
   crashOpenIssue: (ids) => ipcRenderer.invoke('crash-open-issue', ids),
   onCrashFound: (callback) => listen('crash-found', callback),
+  onCrashDraftOpened: (callback) => listen('crash-draft-opened', callback),
 
   // In-app feedback window: local preview + user-consented Issue draft
   feedbackPreview: (payload) => ipcRenderer.invoke('feedback-preview', payload),
