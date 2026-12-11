@@ -27,17 +27,23 @@ function emptyIndex() {
 // the main process; with a few thousand chunks that is a visible stall.
 const indexCache = new Map(); // userData -> { mtimeMs, size, idx }
 
-function load(userData) {
+function load(userData, forWrite) {
   const p = indexPath(userData);
   let st;
   try { st = fs.statSync(p); } catch (_) { indexCache.delete(userData); return emptyIndex(); }
   const hit = indexCache.get(userData);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.idx;
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    // Writers MUST get a private copy: mutating the cached object in place
+    // meant a failed save left un-persisted documents in memory, which then
+    // looked present on the next read and got baked into a later successful
+    // save. Read-only callers keep the shared reference (no clone cost).
+    return forWrite ? JSON.parse(JSON.stringify(hit.idx)) : hit.idx;
+  }
   try {
     const j = JSON.parse(fs.readFileSync(p, 'utf8'));
     if (!j || !Array.isArray(j.chunks)) { indexCache.delete(userData); return emptyIndex(); }
     indexCache.set(userData, { mtimeMs: st.mtimeMs, size: st.size, idx: j });
-    return j;
+    return forWrite ? JSON.parse(JSON.stringify(j)) : j;
   } catch (_) { indexCache.delete(userData); return emptyIndex(); }
 }
 
@@ -116,7 +122,7 @@ function rebuildVectors(idx) {
 
 function addDocument(userData, doc) {
   // doc = { name, text, source }
-  const idx = load(userData);
+  const idx = load(userData, true);
   const pieces = chunkText(doc.text);
   if (!pieces.length) return { ok: false, error: '文档没有可索引的文字' };
   const docId = 'doc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
@@ -149,7 +155,7 @@ function addDocument(userData, doc) {
 }
 
 function removeDocument(userData, docId) {
-  const idx = load(userData);
+  const idx = load(userData, true);
   idx.docs = idx.docs.filter((d) => d.id !== docId);
   idx.chunks = idx.chunks.filter((c) => c.docId !== docId);
   rebuildVectors(idx);
