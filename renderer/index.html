@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
@@ -13,6 +13,14 @@
       <div class="rail-logo" title="ModelLodge">
         <svg viewBox="0 0 32 32"><path d="M16 3 5 9v14l11 6 11-6V9L16 3z"/><path d="m5 9 11 6 11-6M16 15v14"/></svg>
       </div>
+      <button class="nav-item rail-item" data-view="chat" title="AI 对话">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 2.5V18A7.5 7.5 0 0 1 10 4h2.5a7.5 7.5 0 0 1 7.5 7.5z"/></svg>
+        <span>AI 对话</span>
+      </button>
+      <button class="nav-item rail-item" data-view="developer" title="开发者">
+        <svg viewBox="0 0 24 24" class="nav-icon"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M14 5l-4 14"/></svg>
+        <span>开发者</span>
+      </button>
       <button class="nav-item rail-item" data-view="all" title="模型库">
         <svg viewBox="0 0 24 24" class="nav-icon"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         <span>模型库</span>
@@ -24,10 +32,6 @@
       <button class="nav-item rail-item" data-view="download" title="下载模型">
         <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
         <span>下载模型</span>
-      </button>
-      <button class="nav-item rail-item" data-view="chat" title="AI 对话">
-        <svg viewBox="0 0 24 24" class="nav-icon"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 2.5V18A7.5 7.5 0 0 1 10 4h2.5a7.5 7.5 0 0 1 7.5 7.5z"/></svg>
-        <span>AI 对话</span>
       </button>
       <button class="nav-item rail-item" data-view="tools" title="工作工具箱">
         <svg viewBox="0 0 24 24" class="nav-icon"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-3 3-3-3 3-3z"/></svg>
@@ -58,8 +62,16 @@
         </div>
       </div>
       <div class="sidebar-section">
-        <div class="sidebar-label" data-i18n="nav.library">模型库</div>
-        <button class="nav-item active" data-view="all">
+        <div class="sidebar-label" data-i18n="nav.library">工作台</div>
+        <button class="nav-item active" data-view="chat">
+          <svg viewBox="0 0 24 24" class="nav-icon"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.5A8 8 0 0 1 13 4h0a8 8 0 0 1 8 8z"/></svg>
+          <span data-i18n="nav.chat">AI 对话</span>
+        </button>
+        <button class="nav-item" data-view="developer">
+          <svg viewBox="0 0 24 24" class="nav-icon"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M14 5l-4 14"/></svg>
+          <span data-i18n="nav.developer">开发者</span>
+        </button>
+        <button class="nav-item" data-view="all">
           <svg viewBox="0 0 24 24" class="nav-icon"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
           <span data-i18n="nav.all">全部模型</span>
           <span id="count-all" class="nav-badge">0</span>
@@ -71,10 +83,6 @@
         <button class="nav-item" data-view="download">
           <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
           <span data-i18n="nav.download">下载模型</span>
-        </button>
-        <button class="nav-item" data-view="chat">
-          <svg viewBox="0 0 24 24" class="nav-icon"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-5.5A8 8 0 0 1 13 4h0a8 8 0 0 1 8 8z"/></svg>
-          <span data-i18n="nav.chat">AI 对话</span>
         </button>
         <button class="nav-item" data-view="tools">
           <svg viewBox="0 0 24 24" class="nav-icon"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17v3h3l5.3-5.3a4 4 0 0 0 5.4-5.4l-3 3-3-3 3-3z"/></svg>
@@ -118,7 +126,7 @@
     <!-- Main panel -->
     <section class="main-panel">
       <!-- Library view -->
-      <div id="library-view" class="view-container">
+      <div id="library-view" class="view-container hidden">
       <div class="toolbar">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" class="search-icon"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -268,7 +276,7 @@
       </div>
 
       <!-- AI chat view -->
-      <div id="chat-view" class="view-container hidden">
+      <div id="chat-view" class="view-container">
         <div class="chat-layout">
           <div class="chat-side">
             <div class="chat-side-heading">
@@ -361,8 +369,10 @@
           <div class="chat-main">
             <div id="chat-messages" class="chat-messages">
               <div class="chat-welcome">
-                <div class="chat-welcome-icon">💬</div>
-                <h2 data-i18n="chat.title">本地模型对话</h2>
+                <div class="chat-welcome-icon welcome-brand">
+                  <svg viewBox="0 0 32 32"><path d="M16 3 5 9v14l11 6 11-6V9L16 3z"/><path d="m5 9 11 6 11-6M16 15v14"/></svg>
+                </div>
+                <h2 class="welcome-headline">今天想做点什么？</h2>
                 <p data-i18n="chat.desc">软件自带推理引擎，选个模型就能聊。默认完全离线，开启「联网搜索」后可实时检索资料。</p>
                 <div class="chat-welcome-cards">
                   <button class="welcome-card" id="wc-doc" data-wc-action="tools-doc">
@@ -469,6 +479,64 @@
         </div>
       </div>
 
+      <!-- Developer view (Ctrl+2 style: server, endpoints, loaded model, logs) -->
+      <div id="developer-view" class="view-container developer-view hidden">
+        <div class="dev-wrap">
+          <div class="dev-hero">
+            <div>
+              <h1 data-i18n="dev.title">开发者</h1>
+              <p data-i18n="dev.desc">把本机模型变成标准接口，供其它工具调用；这里查看服务状态与可用接口。</p>
+            </div>
+            <button id="dev-open-settings" class="secondary-btn" data-i18n="dev.settings">服务设置</button>
+          </div>
+
+          <!-- Server status -->
+          <section class="dev-card dev-status-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="dev.server">本地服务状态</h2>
+              <span id="dev-server-badge" class="dev-badge dev-badge-off" data-i18n="dev.stopped">已停止</span>
+            </div>
+            <div class="dev-status-grid">
+              <div class="dev-kv"><span data-i18n="dev.baseUrl">接口地址</span><code id="dev-base-url">-</code></div>
+              <div class="dev-kv"><span data-i18n="dev.token">访问令牌</span><code id="dev-token" class="dev-token">-</code><button id="dev-copy-token" class="dev-mini-btn" data-i18n="dev.copy">复制</button></div>
+              <div class="dev-kv"><span data-i18n="dev.scope">访问范围</span><span id="dev-scope">-</span></div>
+            </div>
+            <div class="dev-actions">
+              <button id="dev-toggle" class="primary-btn small-btn" data-i18n="dev.start">启动服务</button>
+              <button id="dev-regen" class="secondary-btn" data-i18n="dev.regen">重置令牌</button>
+              <button id="dev-copy-curl" class="secondary-btn" data-i18n="dev.copyExample">复制调用示例</button>
+            </div>
+            <div id="dev-error" class="dev-error hidden"></div>
+          </section>
+
+          <!-- Loaded model -->
+          <section class="dev-card">
+            <div class="dev-card-head"><h2 data-i18n="dev.loaded">已加载模型</h2></div>
+            <div id="dev-model" class="dev-model-empty" data-i18n="dev.noModel">当前没有运行中的模型。到「AI 对话」选择一个模型开始加载。</div>
+          </section>
+
+          <!-- API endpoints -->
+          <section class="dev-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="dev.endpointsTitle">支持的所有 API 接口（OpenAI 兼容格式）</h2>
+              <span class="dev-hint-tag" data-i18n="dev.endpointsHint">兼容主流 AI 客户端</span>
+            </div>
+            <div id="dev-endpoints" class="dev-endpoints"></div>
+            <p class="dev-note" data-i18n="dev.endpointsNote">所有请求都需要在请求头带上 Authorization: Bearer &lt;访问令牌&gt;。模型参数填 local 即可。</p>
+          </section>
+
+          <!-- Developer logs -->
+          <section class="dev-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="dev.logs">开发者日志</h2>
+              <button id="dev-refresh-logs" class="dev-mini-btn" data-i18n="dev.refresh">刷新</button>
+            </div>
+            <div id="dev-log-file" class="dev-log-file">-</div>
+            <pre id="dev-logs" class="dev-logs"></pre>
+          </section>
+        </div>
+      </div>
+
       <!-- Work tools view -->
       <div id="tools-view" class="view-container tools-view hidden">
         <div class="tools-wrap">
@@ -479,6 +547,33 @@
             </div>
             <span class="tools-local-badge" data-i18n="tools.local">本地运行 · 不上传</span>
           </div>
+
+          <!-- Custom skills: user-defined prompt tools -->
+          <section class="tool-card skill-section" id="tool-skills">
+            <div class="tool-card-head">
+              <div>
+                <h2 data-i18n="skill.title">我的技能</h2>
+                <p data-i18n="skill.desc">把你常用的提示词做成一键按钮，点一下就带着它进对话</p>
+              </div>
+              <button id="skill-add-btn" class="primary-btn small-btn" data-i18n="skill.add">新增技能</button>
+            </div>
+            <div id="skill-form" class="skill-form hidden">
+              <div class="skill-form-row">
+                <label><span data-i18n="skill.name">名称</span><input id="skill-name" type="text" maxlength="24" data-i18n-ph="skill.namePh" placeholder="例如：合同条款审查" /></label>
+                <label><span data-i18n="skill.descLabel">一句话说明</span><input id="skill-desc" type="text" maxlength="60" data-i18n-ph="skill.descPh" placeholder="例如：只挑风险条款，给修改建议" /></label>
+              </div>
+              <label class="skill-form-row skill-form-prompt"><span data-i18n="skill.prompt">提示词</span><textarea id="skill-prompt" rows="3" data-i18n-ph="skill.promptPh" placeholder="请输入你的提示词，例如：请审查下面的合同，只指出真实风险条款并给出修改建议："></textarea></label>
+              <div class="skill-form-row skill-form-foot">
+                <label class="skill-check"><input id="skill-web" type="checkbox" /><span data-i18n="skill.web">让它联网搜索</span></label>
+                <div class="skill-form-btns">
+                  <button id="skill-save" class="primary-btn small-btn" data-i18n="skill.save">保存技能</button>
+                  <button id="skill-cancel" class="secondary-btn" data-i18n="skill.cancel">取消</button>
+                </div>
+              </div>
+            </div>
+            <div id="skill-grid" class="ai-tool-grid skill-grid"></div>
+            <div id="skill-empty" class="skill-empty" data-i18n="skill.empty">还没有自定义技能。点「新增技能」把你常用的提示词存成一键按钮。</div>
+          </section>
 
           <!-- AI tools: each card jumps into chat with the right mode + prompt -->
           <div id="ai-toolbox" class="ai-toolbox"></div>
@@ -791,7 +886,7 @@
         </div>
         <div class="detail-section">
           <div class="detail-label">CUDA 加速组件（可选）</div>
-          <div class="cmd-hint">主程序不含 CUDA 二进制，安装包保持轻量。N 卡用户点「下载组件包」（约 713 MB，浏览器下载）后点「导入组件包」，即可使用 CUDA 加速；不装也能用 Vulkan / CPU。CUDA 11 / 12 / 13 均支持，驱动需 525+（建议 570+）。</div>
+          <div class="cmd-hint">主程序不含 CUDA 二进制，安装包保持轻量。<b>要不要下这 713 MB？</b>N 卡 + 驱动 525+ 且常跑 7B 以上模型，值得下；驱动低于 525、AMD / Intel 显卡、或偶尔用用，别下——Vulkan / CPU 已经够用。点「下载组件包」（浏览器下载）后点「导入组件包」即可；CUDA 11 / 12 / 13 均支持，驱动建议 570+。</div>
           <div id="cuda-pack-status" class="cmd-hint" style="margin-top:8px">检测中...</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
             <button id="cuda-pack-download" class="secondary-btn" data-i18n="cuda.download">下载 CUDA 组件包</button>
@@ -898,7 +993,8 @@
         </div>
         <div class="detail-section">
           <div class="detail-label">崩溃报告</div>
-          <div class="cmd-hint">程序异常会自动在本机生成脱敏报告（不含对话、模型名、路径、Token）。你可以随时查看，决定要不要发给作者——发送会打开一个填好内容的 GitHub Issue，由你检查后自己提交，绝不自动上传。</div>
+          <div class="cmd-hint">程序异常会自动在本机生成脱敏报告（不含对话、模型名、路径、Token）。发送只会在浏览器打开一个填好内容的 GitHub Issue 草稿，由你检查后自己点提交——应用绝不自动上传任何内容。</div>
+          <div class="api-row" style="margin-top:8px"><label class="cmd-hint"><input type="checkbox" id="crash-auto-open" checked /> 崩溃后下次启动自动打开 Issue 草稿（仍需你手动点提交；关掉则只提示）</label></div>
           <div id="crash-status" class="cmd-hint" style="margin-top:8px">加载中...</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
             <button id="crash-send-btn" class="primary-btn small-btn">发送崩溃报告（打开 Issue）</button>
@@ -1073,7 +1169,7 @@
         </div>
         <div id="onboarding-step-3" class="onboarding-step hidden">
           <h3>第 3 步 / 共 3 步：CUDA 加速（可选）</h3>
-          <p class="cmd-hint">N 卡用户可下载约 713 MB 的 CUDA 组件包获得显卡加速；不装也能用 Vulkan / CPU 正常跑。</p>
+          <p class="cmd-hint">N 卡 + 驱动 525+ 且常跑 7B 以上模型，可下约 713 MB 的 CUDA 组件包提速；AMD / Intel 显卡或偶尔用用，跳过这步即可，Vulkan / CPU 照常能跑。</p>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
             <button id="onboarding-cuda-download" class="secondary-btn small-btn">下载 CUDA 组件包</button>
             <button id="onboarding-cuda-settings" class="secondary-btn small-btn">去设置里了解</button>
