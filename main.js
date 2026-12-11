@@ -9,12 +9,20 @@ const modelCheck = require('./model-check');
 const updates = require('./updates');
 const telemetry = require('./telemetry');
 const crashReport = require('./crash-report');
+const crashFollowup = require('./crash-followup');
 const modelInventory = require('./model-inventory');
 const modelLinks = require('./model-links');
 const contextFit = require('./context-fit');
 
 let mainWindow;
 const APP_VERSION = app.getVersion();
+
+// Single-instance guard. Without this, a second launch writes over the first
+// instance's crash marker, which the NEXT start reads as "last run crashed"
+// and turns into a false GitHub Issue draft. The second instance also must not
+// run will-quit cleanup (it would delete the primary's marker) nor restore the
+// API server (port conflict with the primary).
+const hasInstanceLock = app.requestSingleInstanceLock();
 
 // Menu/tray callbacks may fire while the window is hidden or being destroyed.
 // Sending into a destroyed webContents throws and silently kills the action.
@@ -108,7 +116,9 @@ function emitFileProgress(data) {
 }
 
 // ---- Crash reports (local, sanitized, user-consented to send) ----
-const crashInit = crashReport.init(app.getPath('userData'), APP_VERSION);
+const crashInit = hasInstanceLock
+  ? crashReport.init(app.getPath('userData'), APP_VERSION)
+  : { abnormalExit: false }; // second instance: never touch the shared marker
 // ---- Optional anonymous failure telemetry (opt-in, local-only by default) ----
 telemetry.init(app.getPath('userData'));
 // Non-intrusive update check: runs once, low priority, never blocks startup.
@@ -153,6 +163,7 @@ logger.info('=== ModelLodge ' + APP_VERSION + ' starting ===');
 // API in before-quit left the app alive in tray with an unloaded model and a
 // dead gateway, with no way for the user to tell what happened.
 app.on('will-quit', () => {
+  if (!hasInstanceLock) return; // second instance must not clean the primary's marker
   // Stop the optional API server and kill the bundled llama-server so neither
   // lingers holding a port or GPU memory.
   try { apiServer.stopServer(); } catch (_) {}
@@ -285,7 +296,25 @@ function createTray() {
 }
 
 const SCREENSHOT_MODE = process.env.MODELLODGE_SCREENSHOT === '1';
+
+// A second launch hands off to the primary instance: focus its window and
+// quit. Everything below (window/tray/API/crash follow-up) runs only in the
+// lock holder, so opening the app twice can no longer fake a crash or fight
+// over the API port.
+app.on('second-instance', () => {
+  // Focus only the real app window. In screenshot/smoke mode there is no
+  // mainWindow, and grabbing some other hidden window here would be wrong.
+  if (SCREENSHOT_MODE) return;
+  const w = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  if (w) {
+    if (w.isMinimized()) w.restore();
+    w.show();
+    w.focus();
+  }
+});
+
 app.whenReady().then(async () => {
+  if (!hasInstanceLock) { app.quit(); return; }
   if (!SCREENSHOT_MODE) {
     createWindow();
     buildMenu();
@@ -315,13 +344,23 @@ app.whenReady().then(async () => {
     }
   } catch (e) { logger.error('api-server restore failed', e); }
 
-  // Tell the renderer if the previous session ended abnormally, so it can
-  // offer (not force) to send a crash report.
+  // Crash follow-up on next launch. Two modes, both WITHOUT any upload:
+  //   autoCrashIssue = true  -> open the pre-filled Issue draft in the browser
+  //                            once for any report not yet drafted, then flag it.
+  //   autoCrashIssue = false -> just tell the renderer so it can offer the
+  //                            existing "send it yourself" toast.
+  // Only the browser's own Submit (user click) ever sends anything.
+  // The orchestration lives in crash-followup.js so it can be E2E tested in
+  // plain node with injected shell/report doubles.
   if (crashInit && crashInit.abnormalExit) {
     setTimeout(() => {
-      for (const w of BrowserWindow.getAllWindows()) {
-        try { w.webContents.send('crash-found'); } catch (_) {}
-      }
+      crashFollowup.runCrashFollowup({
+        crashReport,
+        shell,
+        logger,
+        getWindows: () => BrowserWindow.getAllWindows(),
+        settings: appSettings,
+      }).catch((e) => logger.error('auto crash draft failed', e));
     }, 2500);
   }
 
@@ -565,7 +604,12 @@ ipcMain.handle('open-path', async (event, target) => {
   // Strip trailing dots/spaces first (Windows ignores them, so "evil.exe."
   // would otherwise slip past extname) and blacklist shell resolvers too.
   const pnorm = String(target || '').replace(/[.\s]+$/, '');
-  const ext = path.extname(pnorm).toLowerCase();
+  // NTFS Alternate Data Streams: "evil.exe::$DATA" / "x.docx:stream" make
+  // extname return ".exe::$DATA" (not blacklisted) while shell.openPath still
+  // executes the file. Strip the ADS suffix before the extension check; the
+  // actual open still uses the original path so normal files are unaffected.
+  const noAds = pnorm.replace(/:[^\\/:*?"<>|]+$/, '');
+  const ext = path.extname(noAds).toLowerCase();
   if (['.exe', '.bat', '.cmd', '.ps1', '.scr', '.msi', '.vbs', '.js', '.hta',
        '.lnk', '.pif', '.com', '.msc', '.cpl', '.jar', '.reg'].includes(ext)) return false;
   shell.openPath(String(target || ''));
@@ -1108,6 +1152,8 @@ const downloader = require('./downloader');
 const chat = require('./chat');
 const engine = require('./engine');
 const websearch = require('./websearch');
+const searchBrain = require('./search-brain');
+const answerMouth = require('./answer-mouth');
 const { downloadFile, searchModels, getModelFiles, getModelDetail, getReadme, buildDownloadOptions, cancelDownload, pauseDownload, resumeDownload, setHfToken, setDownloadThreads, setProxy: setDownloaderProxy, testMirrorSpeed } = downloader;
 // Apply proxy to both the downloader and web search in one place.
 function setProxy(url) {
@@ -1398,6 +1444,7 @@ ipcMain.handle('load-settings', async () => ({
   downloadThreads: appSettings.downloadThreads || 8,
   lang: appSettings.lang || 'zh',
   cols: appSettings.cols || null,
+  autoCrashIssue: appSettings.autoCrashIssue !== false,
   apiServer: {
     enabled: !!(appSettings.apiServer && appSettings.apiServer.enabled),
     lan: !!(appSettings.apiServer && appSettings.apiServer.lan),
@@ -1430,6 +1477,9 @@ ipcMain.handle('save-settings', async (event, settings) => {
     }
     if (['auto', 'cuda', 'vulkan', 'cpu'].includes(settings.backendPreference)) {
       appSettings.backendPreference = settings.backendPreference;
+    }
+    if (typeof settings.autoCrashIssue === 'boolean') {
+      appSettings.autoCrashIssue = settings.autoCrashIssue;
     }
     if (typeof settings.proxy === 'string') {
       appSettings.proxy = settings.proxy.trim();
@@ -1626,6 +1676,22 @@ try {
     logger.info('[migration] API token moved into encrypted secrets.json');
   }
 } catch (e) { logger.error('api token migration failed', e); }
+
+// One-time migration: older builds shipped dark as the default and wrote it
+// into settings.json. New default is light, so flip the old auto-written dark
+// value once — but never override a deliberate choice made AFTER this marker
+// exists (users who still prefer dark keep it on every launch).
+try {
+  if (!appSettings.themeMigratedToLight) {
+    if (appSettings.theme === 'dark' || !appSettings.theme) {
+      appSettings.theme = 'light';
+      atomicWriteJson(settingsPath, appSettings, true);
+      logger.info('[migration] theme default migrated dark -> light');
+    }
+    appSettings.themeMigratedToLight = true;
+    atomicWriteJson(settingsPath, appSettings, true);
+  }
+} catch (e) { logger.error('theme migration failed', e); }
 
 // Sync HF token into the downloader on startup and whenever it changes.
 function syncCrashRedaction() {
@@ -2028,6 +2094,15 @@ ipcMain.handle('engine-detect', async () => {
   }
 });
 
+// Lightweight "is my model already running?" check. The send path and the
+// model-selection pre-warm only need the in-memory running slot — they do NOT
+// need detectEngines()'s filesystem scans + nvidia-smi (~400ms) on every send.
+// Keeps the full engine-detect IPC for the status panel that needs the details.
+ipcMain.handle('engine-status', async () => {
+  try { return { ok: true, status: engine.engineStatus() }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+
 // Suggest conservative runtime parameters from VRAM + model size.
 // Which advanced flags the actual llama-server binary understands. The UI
 // uses this to disable unsupported options instead of letting startup fail.
@@ -2067,27 +2142,13 @@ ipcMain.handle('engine-suggest', async (event, modelBytes, vramMB, freeMB) => {
 
 // Live dedicated VRAM usage (NVIDIA). Used for the chat-page meter and
 // "spilling into shared memory" warning. Local only — no telemetry.
+// Shares engine.nvidiaInfo()'s single cached nvidia-smi call with engine
+// detection / model-load suggestions, so a load no longer spawns a second
+// ~140ms nvidia-smi just to read the same card.
 ipcMain.handle('vram-usage', async () => {
   try {
-    const { execFile } = require('child_process');
-    const out = await new Promise((resolve) => {
-      execFile('nvidia-smi', [
-        '--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu',
-        '--format=csv,noheader,nounits',
-      ], { timeout: 5000, windowsHide: true, encoding: 'utf8' },
-        (err, stdout) => resolve(err ? '' : (stdout || '')));
-    });
-    const gpus = [];
-    for (const line of String(out).split(/\r?\n/)) {
-      const p = line.split(',').map((s) => s.trim());
-      if (p.length < 4) continue;
-      const usedMB = parseFloat(p[1]);
-      const freeMB = parseFloat(p[2]);
-      const totalMB = parseFloat(p[3]);
-      if (!isFinite(totalMB) || totalMB <= 0) continue;
-      gpus.push({ name: p[0], usedMB: usedMB || 0, freeMB: freeMB || 0, totalMB, util: parseFloat(p[4]) || 0 });
-    }
-    return { ok: true, gpus };
+    const info = await engine.nvidiaInfo();
+    return { ok: true, gpus: info.gpus || [] };
   } catch (e) {
     return { ok: false, gpus: [], error: e.message };
   }
@@ -2166,6 +2227,31 @@ ipcMain.handle('telemetry-export', async () => {
 });
 
 // Bundle local logs + non-secret settings into a zip on the Desktop.
+// Developer page: read the tail of the latest local log, sanitised. Used only
+// by the in-app Developer view; it never leaves the machine and never includes
+// chat content, tokens or raw filesystem paths.
+ipcMain.handle('dev-logs', async (event, opts) => {
+  try {
+    const dir = logger.getLogDir();
+    if (!fs.existsSync(dir)) return { ok: true, lines: [] };
+    const files = fs.readdirSync(dir)
+      .filter((f) => /^modellodge-\d{4}-\d{2}-\d{2}(-\d+)?\.log$/.test(f))
+      .sort()
+      .reverse();
+    if (!files.length) return { ok: true, lines: [] };
+    const limit = Math.min(Math.max(Number(opts && opts.limit) || 120, 1), 400);
+    // Read asynchronously (never block the main thread) and take the TAIL
+    // lines BEFORE sanitising. crashReport.sanitize() caps at 8000 chars —
+    // sanitising the whole file first kept only the OLDEST 8000 chars, so the
+    // newest lines were invisible on any real log. Sanitise each tail line
+    // individually instead.
+    const raw = await fs.promises.readFile(path.join(dir, files[0]), 'utf8');
+    const lines = raw.split(/\r?\n/).filter(Boolean).slice(-limit)
+      .map((ln) => crashReport.sanitize(ln));
+    return { ok: true, file: files[0], lines };
+  } catch (e) { return { ok: false, error: e.message, lines: [] }; }
+});
+
 ipcMain.handle('export-diagnostics', async () => {
   try {
     const AdmZip = require('adm-zip');
@@ -2581,6 +2667,39 @@ ipcMain.handle('web-search', async (event, query) => {
     return r;
   } catch (err) {
     return { ok: false, results: [], error: err.message || String(err) };
+  }
+});
+
+// Rebuilt retrieval brain: returns a structured EvidencePack (sources + atomic
+// facts + gaps) instead of a blob of web-page summaries. The renderer feeds it
+// to the answer mouth both for the pre-generation directive and post-check.
+ipcMain.handle('research', async (event, query, opts) => {
+  try {
+    const pack = await searchBrain.research(query, opts || {});
+    // Pre-render the two strings the renderer needs, so the renderer never has
+    // to require Node modules (contextIsolation: true).
+    pack.evidenceText = searchBrain.renderEvidence(pack);
+    pack.directive = answerMouth.buildDirective(pack);
+    return pack;
+  } catch (err) {
+    const bad = { ok: false, question: String(query || ''), sources: [], facts: [], gaps: [], warnings: [err.message || String(err)] };
+    bad.evidenceText = '';
+    bad.directive = answerMouth.buildDirective(bad);
+    return bad;
+  }
+});
+
+// Post-generation mouth check: verify the model's answer against the evidence
+// pack. On failure the main process returns a deterministic, citable answer
+// built straight from the evidence instead of a destructive refusal.
+ipcMain.handle('mouth-check', async (event, answer, evidence, question) => {
+  try {
+    // Live answers were already shown to the user as they streamed. Keep the
+    // text they saw unless there is a hard contradiction; compose() (still used
+    // by audits) is stricter and may swap in a fallback over a missing [n].
+    return answerMouth.composeLive(answer, evidence, question);
+  } catch (err) {
+    return { content: String(answer || ''), degraded: false, check: { ok: true, reason: 'check unavailable' } };
   }
 });
 
