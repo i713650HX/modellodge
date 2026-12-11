@@ -101,6 +101,7 @@ function record(type, info) {
       message: message.slice(0, 1000),
       stack: stack.slice(0, 6000),
       reported: false,
+      draftOpened: false,
     };
     fs.writeFileSync(path.join(crashDir, report.id + '.json'), JSON.stringify(report, null, 2), 'utf8');
     prune();
@@ -141,6 +142,23 @@ function markReported(ids) {
       const p = path.join(crashDir, r.id + '.json');
       const j = JSON.parse(fs.readFileSync(p, 'utf8'));
       j.reported = true;
+      j.draftOpened = true;
+      fs.writeFileSync(p, JSON.stringify(j, null, 2), 'utf8');
+    }
+  } catch (e) {}
+}
+
+// Mark that a pre-filled Issue draft was auto-opened on startup. Kept separate
+// from `reported` (which means the user actually clicked Submit in the browser):
+// this flag only prevents the browser from being opened again next launch.
+function markDraftOpened(ids) {
+  try {
+    const set = new Set(Array.isArray(ids) ? ids : []);
+    for (const r of list()) {
+      if (!set.has(r.id)) continue;
+      const p = path.join(crashDir, r.id + '.json');
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      j.draftOpened = true;
       fs.writeFileSync(p, JSON.stringify(j, null, 2), 'utf8');
     }
   } catch (e) {}
@@ -153,6 +171,19 @@ function clear() {
     }
   } catch (e) {}
   return { ok: true };
+}
+
+// Cap a string by its ENCODED length. One Chinese character becomes 9 chars
+// after percent-encoding (%E4%B8%AD), not 3 — a raw char cap still produced a
+// 30k URL that Windows ShellExecute silently fails to launch.
+function encodeCapped(s, maxEncoded) {
+  let out = '';
+  for (const ch of String(s || '')) {
+    const piece = encodeURIComponent(ch);
+    if (out.length + piece.length > maxEncoded) break;
+    out += piece;
+  }
+  return out;
 }
 
 // Build a pre-filled GitHub Issue URL. The user reviews and submits it —
@@ -179,7 +210,7 @@ function issueUrl(reports) {
     '1.',
   ].join('\n');
   const title = '[Crash] ' + ((arr[0] && arr[0].type) || '异常退出');
-  return ISSUE_URL + '?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body.slice(0, 16000));
+  return ISSUE_URL + '?title=' + encodeCapped(title, 500) + '&body=' + encodeCapped(body, 12000);
 }
 
 // ---- In-app feedback window ---------------------------------------------
@@ -230,16 +261,22 @@ function feedbackIssue(payload, context) {
     lines.push('```');
   }
   lines.push('', '---', '', '作者回复与后续沟通请直接在本 Issue 下进行，谢谢。');
-  const body = lines.join('\n').slice(0, 16000);
+  // Same encoded-length cap as issueUrl(): a 4000-char Chinese detail becomes
+  // a 36k URL with a plain slice cap, and shell.openExternal then fails.
+  // Keep `body` (the in-app preview) in sync with what actually gets submitted.
+  const titleFull = '[' + FEEDBACK_TYPES[kind] + '] ' + title;
+  const titleEnc = encodeCapped(titleFull, 500);
+  const bodyEnc = encodeCapped(lines.join('\n'), 12000);
+  const body = decodeURIComponent(bodyEnc);
   return {
     type: kind,
-    title: '[' + FEEDBACK_TYPES[kind] + '] ' + title,
+    title: titleFull,
     body,
-    url: ISSUE_URL + '?title=' + encodeURIComponent('[' + FEEDBACK_TYPES[kind] + '] ' + title) + '&body=' + encodeURIComponent(body),
+    url: ISSUE_URL + '?title=' + titleEnc + '&body=' + bodyEnc,
   };
 }
 
 module.exports = {
-  init, cleanExit, record, list, markReported, clear, issueUrl, sanitize, setSecretValues, ISSUE_URL,
+  init, cleanExit, record, list, markReported, markDraftOpened, clear, issueUrl, sanitize, setSecretValues, ISSUE_URL,
   feedbackIssue, FEEDBACK_TYPES, FB_LIMITS,
 };
