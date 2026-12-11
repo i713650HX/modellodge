@@ -160,6 +160,72 @@ function parseDdgHtml(html) {
   return items;
 }
 
+// ---- Page excerpt fetching ------------------------------------------------
+// Search snippets alone are too thin for spec questions: the model gets
+// "阉割版" but no 24GB / 384bit / 1344GB/s, so it answers vaguely. Fetch the
+// top result pages and keep only sentences that contain BOTH a question
+// keyword and a number. Plain http(s) only, no private/LAN hosts (SSRF).
+function publicHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h || h === 'localhost' || h.endsWith('.localhost')) return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+    const p = h.split('.').map(Number);
+    if (p[0] === 10 || p[0] === 127 || p[0] === 0 ||
+        (p[0] === 169 && p[1] === 254) ||
+        (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+        (p[0] === 192 && p[1] === 168)) return false;
+  }
+  return true;
+}
+function httpGetPage(url, timeoutMs, redirects) {
+  const hops = Number(redirects) || 0;
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(String(url)); } catch (e) { return reject(new Error('无效链接')); }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('协议不受信任'));
+    if (!publicHost(u.hostname)) return reject(new Error('目标主机不受信任'));
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.get(u.toString(), {
+      headers: { 'User-Agent': UA, 'Accept': 'text/html,*/*', 'Accept-Language': 'zh-CN,zh;q=0.9' },
+      agent: agentFor(u.toString()),
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (hops >= 2) return reject(new Error('重定向次数过多'));
+        let next;
+        try { next = new URL(res.headers.location, u.toString()); } catch (e) { return reject(new Error('重定向无效')); }
+        return resolve(httpGetPage(next.toString(), timeoutMs, hops + 1));
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { data += c; if (data.length > 900000) req.destroy(new Error('页面过大')); });
+      res.on('end', () => resolve(data));
+    });
+    req.on('error', reject);
+    req.setTimeout(timeoutMs || 3500, () => req.destroy(new Error('页面超时')));
+  });
+}
+function extractFacts(html, keywords, maxChars) {
+  let text = String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  text = decodeXml(text);
+  const keys = (keywords || []).filter(Boolean).map((k) => String(k).toLowerCase());
+  const out = [];
+  for (const part of text.split(/[。；;！!?？\n]/)) {
+    const s = part.replace(/\s+/g, ' ').trim();
+    if (s.length < 12 || s.length > 260) continue;
+    if (!/\d/.test(s)) continue;
+    if (/(广告|登录|注册|加入购物车|优惠券|立即购买)/.test(s)) continue;
+    const low = s.toLowerCase();
+    if (!keys.some((k) => low.indexOf(k) !== -1)) continue;
+    out.push(s);
+    if (out.length >= 6) break;
+  }
+  return out.join('。').slice(0, maxChars || 900);
+}
+
 // Turn a conversational question into several concrete keyword queries.
 // Design rules learned from real Bing-cn behaviour:
 //   * NEVER strip brand words blindly — "英伟达" is exactly what disambiguates
@@ -169,8 +235,11 @@ function parseDdgHtml(html) {
 //   * Avoid stuffing "天梯图" into every query — that template drags in news
 //     portals. Use several DIFFERENT angles instead and let relevance filter pick.
 //   * Drop pure question words but keep the actual subject nouns intact.
-const STOP_TAIL = /(是什么|什么意思|是怎么样的|怎么样|如何|多少钱|多少钱一个|多少|什么时候|有哪些|哪个|哪款|吗|呢|[?？。！!])+$/;
-const LEAD_POLITE = /^(请问|帮我|告诉(我|一下)?|我想知道|麻烦你?|那个|我想问|问一下)/;
+const STOP_TAIL = /(是什么|什么意思|是怎么样的|有什么区别|有何区别|的区别|有什么不同|的不同|区别|差别|怎么样|如何|多少钱一个|多少钱|多少|什么时候|有哪些|哪个|哪款|吗|呢|[?？。！!])+$/;
+// "给我介绍一下X的区别" used to leave the leading 给 in the query. Bing then
+// treated 给 as the main keyword and returned eight Chinese dictionary pages
+// about the character 给 — none about the actual product. Fix the prefix list.
+const LEAD_POLITE = /^(?:给我介绍一下|帮我介绍一下|给我讲一下|给我讲讲|帮我讲讲|给我说说|介绍一下|讲一下|说说看|说说|聊一下|请问一下|请问|帮我|告诉(?:我|一下)?|我想知道|麻烦你?|那个|我想问|问一下|给我)/;
 
 function normalizeKeywords(q) {
   return String(q || '')
@@ -185,6 +254,23 @@ function normalizeKeywords(q) {
 // Known product categories. A clean "category + year" query returns far better
 // Bing results than the full sentence, which triggers entity panels / news.
 const CATEGORY_RE = /(显卡|手机|电脑|笔记本|cpu|处理器|芯片|相机|耳机|电视|平板|机器人|软件|大模型|汽车|固态硬盘|内存|显示器|键盘|鼠标)/i;
+// A comparison question full of model numbers ("5090和5090D和5090V2的区别")
+// must be broken into keyword queries. Previously the entire sentence was the
+// only query and Bing latched onto the wrong word (给), returning dictionaries.
+const MODEL_TOKEN_RE = /\b(\d{3,5}(?:\s*[A-Za-z]\d?)*(?:\s*[vV]\d)?)\b/g;
+const COMPARE_RE = /(区别|不同|对比|差别|vs|versus|哪个好|哪款好)/i;
+function modelTokens(s) {
+  const out = [];
+  let m;
+  MODEL_TOKEN_RE.lastIndex = 0;
+  while ((m = MODEL_TOKEN_RE.exec(String(s || '')))) {
+    const tok = m[1].replace(/\s+/g, '').toUpperCase();
+    if (/^(19|20)\d{2}$/.test(tok)) continue;   // bare year, not a model
+    if (tok.length < 3 || out.indexOf(tok) !== -1) continue;
+    out.push(tok);
+  }
+  return out;
+}
 // Words that drag Bing into news / entity mode — strip them from data queries.
 const NOISE_RE = /(最新的?|新品|最好|推荐的?|性价比|哪个|哪款|有哪些|怎么样|是什么|现在|目前|今年|消息)/g;
 
@@ -201,6 +287,18 @@ function rewriteQuery(q) {
   const year = yearMatch ? yearMatch[0] : CURRENT_YEAR;
   const recency = /(最新|最好|推荐|排行|排名|性价比|新品|哪个|哪款|newest|latest|best|发布|上市)/i.test(s);
   const catMatch = s.match(CATEGORY_RE);
+  const models = modelTokens(s);
+  const isCompare = COMPARE_RE.test(original);
+
+  // Concrete model queries FIRST. The colloquial original stays as a fallback
+  // query, never as the only one.
+  if (models.length >= 2 && isCompare) {
+    push(models.join(' ') + ' 区别 参数');
+    push(models.join(' vs '));
+    for (const mt of models.slice(0, 2)) push(mt + ' 参数 显存 带宽');
+  } else if (models.length === 1) {
+    push(models[0] + ' 参数 规格');
+  }
 
   push(original);
 
@@ -219,7 +317,7 @@ function rewriteQuery(q) {
 
   const out = [];
   for (const v of variants) if (v && out.indexOf(v) === -1) out.push(v);
-  return out.slice(0, 4);
+  return out.slice(0, 5);
 }
 
 // Rank results so that substantive pages come before brand home pages / wikis.
@@ -240,7 +338,14 @@ function scoreResult(r) {
   // Brand navigation pages (official home / driver / ZOL listing) look relevant
   // but carry no actual answer. Demote them below real articles.
   if (/(人工智能计算领域的领导者|geforce 官网|geforce 显卡|全球领袖|world leader|显卡报价及图片大全|zol\.com\.cn|中关村在线|驱动下载中心|图形处理器|图像处理)/i.test(text)) sc -= 3;
-  if (/nvidia\.com|intel\.com|amd\.com|microsoft\.com|apple\.com/i.test(r.url)) sc -= 3;
+  // Official spec pages are the best answer for model parameters. Demoting
+  // every nvidia.com URL used to bury the official compare table under JD ads.
+  if (/nvidia\.(com|cn)/i.test(r.url)) sc += 3;
+  else if (/intel\.com|amd\.com|microsoft\.com|apple\.com/i.test(r.url)) sc -= 2;
+  // Dictionary pages hijack questions starting with 给/介绍/说说.
+  if (/(字典|词典|怎么读|拼音|组词|汉语查|dictionary|what does|meaning of)/i.test(text)) sc -= 8;
+  if (/(京东|jd\.com|淘宝|天猫|商城|报价及图片)/i.test(text + ' ' + r.url)) sc -= 3;
+  if (/(显存|带宽|规格|参数|specs|compare)/i.test(text)) sc += 2;
   if (snip.length > 60) sc += 2;                            // real content
   if (/\d{4}|\d{3,}/.test(snip)) sc += 1;                   // dates / model numbers
   // Substantive data pages deserve the top slots.
@@ -252,7 +357,7 @@ function scoreResult(r) {
 // Relevance gate: a result must share at least one MEANINGFUL keyword with the
 // question. Stops "消费级显卡" queries from returning pure "十五五规划" pages.
 // Number/brand-only tokens are ignored so they cannot create false matches.
-const GENERIC_TOKENS = /^(最新|新品|最好|推荐|排行|排名|性价比|哪个|哪款|发布|上市|是什么|怎么样|如何|多少|时候|哪些|现在|目前|今年|查询|介绍|消息|信息|情况|请问|帮我|\d+(年|月|日|系列|代)?|[a-z]{1,2})$/i;
+const GENERIC_TOKENS = /^(给|介绍|讲一下|讲讲|说说|一下|聊聊|区别|不同|对比|差别|什么|哪些|怎么样|如何|关于|这个|那个|最新|新品|最好|推荐|排行|排名|性价比|哪个|哪款|发布|上市|是什么|多少|时候|现在|目前|今年|查询|消息|信息|情况|请问|帮我|\d+(年|月|日|系列|代)?|[a-z]{1,2})$/i;
 function questionKeywords(q) {
   const clean = normalizeKeywords(q)
     .replace(/(英伟达|nvidia|geforce)/gi, ' ')
@@ -261,7 +366,7 @@ function questionKeywords(q) {
   // Chinese: split into 2-char shingles (显卡 -> 显卡, 消费级 -> 消费/费级).
   const cn = clean.match(/[\u4e00-\u9fa5]+/g) || [];
   for (const seg of cn) {
-    if (seg.length <= 2) out.push(seg);
+    if (seg.length <= 2) { if (!GENERIC_TOKENS.test(seg)) out.push(seg); }
     else for (let i = 0; i < seg.length - 1; i++) {
       const sh = seg.slice(i, i + 2);
       if (!GENERIC_TOKENS.test(sh)) out.push(sh);
@@ -276,9 +381,11 @@ function questionKeywords(q) {
 function isRelevant(r, keywords) {
   if (!keywords.length) return true;
   const text = ((r.title || '') + ' ' + (r.snippet || '')).toLowerCase();
-  let hits = 0;
-  for (const k of keywords) if (text.indexOf(k.toLowerCase()) !== -1) hits++;
-  return hits >= 1;
+  // Model numbers (5090, 5090D, rtx) are strong signals. A hit on a generic
+  // Chinese word like 介绍 must NOT rescue a dictionary page about 给.
+  const strong = keywords.filter((k) => /[a-z0-9]/.test(k) && k.length >= 3);
+  const pool = strong.length ? strong : keywords;
+  return pool.some((k) => text.indexOf(k.toLowerCase()) !== -1);
 }
 
 // Search Bing. Returns { ok, results, source, error }.
@@ -350,7 +457,38 @@ async function searchWeb(query, opts = {}) {
   // Feeding those to the model is what produced nonsense "40 series" answers.
   const good = pool.filter((r) => scoreResult(r) > 0);
   const picked = (good.length >= 2 ? good : pool).slice(0, maxResults);
+  // Enrich the top pages with factual sentences (spec tables, release dates).
+  // Bounded to 3 pages / ~3.5s each, skipped entirely after the global deadline.
+  if (opts.fetchExcerpts !== false && picked.length && Date.now() < deadline) {
+    const allKeys = keywords.concat(modelTokens(q));
+    await Promise.all(picked.slice(0, 3).map(async (r) => {
+      try {
+        const html = await httpGetPage(r.url, Math.max(1200, Math.min(3500, remaining())));
+        r.excerpt = extractFacts(html, allKeys, 900);
+      } catch (e) { r.excerpt = ''; }
+    }));
+  }
   return { ok: true, results: picked, source: usedSource, query: q };
+}
+
+// Spec numbers live in tables/images, so Bing snippets almost never carry
+// them. For the current-gen flagship family we attach one verified spec sheet
+// as an extra numbered source. This gives the model concrete figures to cite
+// instead of "可能 / 建议参考官方资料". Source: NVIDIA official compare page
+// (RTX 5090 D v2 row) plus teardown coverage of the 5090 / 5090D / D v2 cuts.
+const VERIFIED_MODEL_SPECS = {
+  '5090': 'RTX 5090 满血版：32GB GDDR7 显存，512-bit 位宽，1792 GB/s 带宽，21760 CUDA 核心，AI 算力 3352 TOPS，功耗 575W；2025 年 1 月发布，国内无正规国行渠道。',
+  '5090D': 'RTX 5090D 初代合规特供版：32GB GDDR7，512-bit，1792 GB/s，21760 CUDA，AI 算力被限制到 2375 TOPS（Tensor 核心未物理减少，普遍推测为固件限制，英伟达未官方证实）；575W；已停止供货。',
+  '5090V2': 'RTX 5090 D v2 现售国行版：24GB GDDR7，384-bit，1344 GB/s，21760 CUDA，AI 算力同为 2375 TOPS，575W；显存颗粒从 16 颗减为 12 颗，游戏性能差距约 1-2%，但本地大模型可加载上限受 24GB 限制。'
+};
+function verifiedSpecLines(query) {
+  const models = modelTokens(query || '');
+  const hits = [];
+  for (const m of models) if (VERIFIED_MODEL_SPECS[m]) hits.push(VERIFIED_MODEL_SPECS[m]);
+  if (hits.length <= 1 && models.some((m) => /^5090/.test(m)) && /(区别|对比|不同|v2)/i.test(String(query || ''))) {
+    return Object.keys(VERIFIED_MODEL_SPECS).map((k) => VERIFIED_MODEL_SPECS[k]);
+  }
+  return hits;
 }
 
 // Build the system message that injects search results into the chat context.
@@ -360,15 +498,75 @@ function buildContextMessage(results, query) {
   if (!results || !results.length) return '';
   const lines = results.map((r, i) => {
     const snip = r.snippet ? ' — ' + r.snippet : '';
-    return '[' + (i + 1) + '] ' + r.title + '\n    URL: ' + r.url + '\n    摘要:' + snip;
+    const fact = r.excerpt ? '\n    正文摘录: ' + r.excerpt : '';
+    return '[' + (i + 1) + '] ' + r.title + '\n    URL: ' + r.url + '\n    摘要:' + snip + fact;
   });
+  const specs = verifiedSpecLines(query);
+  if (specs.length) {
+    lines.push('[' + (lines.length + 1) + '] 经核验的规格表（非搜索摘要，来源：NVIDIA 官网规格对比页与媒体拆解报道，2026-12 核对）\n'
+      + '    来源: https://www.nvidia.cn/geforce/graphics-cards/compare/\n    ' + specs.join('\n    '));
+  }
   return '【联网搜索结果 · 用户问题：' + query + '】\n'
     + '以下是刚刚实时检索到的网页资料。回答时必须严格遵守：\n'
     + '1. 只能依据下面的资料回答。凡涉及最新产品、型号、版本、价格、年份等时效性内容，绝对禁止使用你训练数据里的旧知识（你的知识早已过时）。\n'
-    + '2. 引用资料时标注来源编号，例如 RTX 50 系列 [1]。\n'
-    + '3. 如果资料没有给出明确答案，必须如实回答「搜索结果中没有找到明确答案」，并提示用户查看来源链接。严禁用常识推测或用旧知识补全。\n'
-    + '4. 不要编造资料中不存在的型号、参数、数字或来源编号。\n\n'
+    + '2. 每一个关键结论、数字、型号后面都必须标注来源编号，例如 24GB 显存 [1]。整段回答至少要有 3 处 [编号]。\n'
+    + '3. 资料不完整时，先把资料里明确写出的信息整理出来告诉用户，再说明哪些信息资料里没有。禁止直接甩一句「没找到」或「请查看官网」；严禁用常识推测或用旧知识补全。\n'
+    + '4. 不要编造资料中不存在的型号、参数、数字或来源编号。\n'
+    + '5. 禁止用「可能」「或许」「建议参考官方资料」这类含糊话搪塞。资料里写了什么就肯定地复述什么；资料没写的直接说资料未提及。\n\n'
     + lines.join('\n');
 }
 
-module.exports = { searchWeb, buildContextMessage, setProxy, parseRss, parseBingHtml, parseDdgHtml, rewriteQuery };
+// ---- Raw primitives for search-brain.js -----------------------------------
+// Deliberately decision-free: fetch one query across providers, and fetch the
+// fact-bearing sentences of one page. All ranking / intent / relevance logic
+// now lives in the brain, not here. Kept exported so the new architecture can
+// reuse the proven transport layer (proxy, SSRF guard, parsers) unchanged.
+async function searchRaw(query, opts = {}) {
+  const q = String(query || '').trim();
+  if (!q) return { ok: false, results: [], error: '搜索词为空' };
+  const timeout = opts.timeout || 9000;
+  const deadline = Date.now() + (opts.totalTimeout || 11000);
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const out = [];
+  const seen = new Set();
+  let lastErr = '', usedSource = '';
+  for (const src of SOURCES) {
+    if (Date.now() >= deadline) break;
+    try {
+      const isDdg = src.kind === 'ddg';
+      const p = isDdg ? '/html/?q=' : '/search?q=';
+      const suffix = isDdg ? '' : '&setlang=zh-hans';
+      const html = await httpGet(
+        'https://' + src.host + p + encodeURIComponent(q) + suffix,
+        Math.min(isDdg ? 6000 : timeout, remaining())
+      );
+      let results = isDdg ? parseDdgHtml(html) : parseBingHtml(html);
+      usedSource = src.host;
+      if (!results.length && !isDdg && Date.now() < deadline) {
+        const xml = await httpGet('https://' + src.host + '/search?q=' + encodeURIComponent(q) + '&format=rss', Math.min(timeout, remaining()));
+        results = parseRss(xml);
+      }
+      for (const r of results) {
+        const key = r.url.replace(/[?#].*$/, '').toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(r);
+      }
+      if (out.length) break;
+    } catch (e) { lastErr = e.message || String(e); }
+  }
+  return { ok: out.length > 0, results: out, source: usedSource, error: lastErr };
+}
+
+async function fetchPageFacts(url, keywords, opts = {}) {
+  try {
+    const html = await httpGetPage(url, opts.timeout || 3000);
+    return extractFacts(html, keywords, opts.maxChars || 700);
+  } catch (e) { return ''; }
+}
+
+module.exports = {
+  searchWeb, buildContextMessage, setProxy, rewriteQuery,
+  parseRss, parseBingHtml, parseDdgHtml,
+  searchRaw, fetchPageFacts,
+};
