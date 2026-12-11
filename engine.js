@@ -246,27 +246,39 @@ function externalEngineCandidates() {
   return out;
 }
 
-// Quick check: is there an NVIDIA GPU, and which driver version is installed?
-// One nvidia-smi call for both, cached for 30s. Driver version matters because
-// CUDA 12 runtimes need >= 525.60.13 (and CUDA 12.8 wants >= 570).
-let nvidiaCache = { at: 0, name: '', driver: null };
+// Quick check: is there an NVIDIA GPU, which driver, and current VRAM usage.
+// ONE nvidia-smi call for all of it, cached briefly. Driver version matters
+// because CUDA 12 runtimes need >= 525.60.13 (CUDA 12.8 wants >= 570); VRAM
+// feeds the chat meter and the model-load suggestion. Previously the chat
+// meter ran its own second nvidia-smi (~140ms) on every load — both are now
+// served by this single cached call, so loading a model does not pay twice.
+// Cache is short (4s) so the meter still looks live during active generation.
+let nvidiaCache = { at: 0, name: '', driver: null, gpus: [] };
 async function nvidiaInfo() {
-  if (Date.now() - nvidiaCache.at < 30000) return nvidiaCache;
-  let name = '', driver = null;
-  try {
-    const { execFile } = require('child_process');
-    const out = await new Promise((resolve) => {
-      execFile('nvidia-smi', ['--query-gpu=name,driver_version', '--format=csv,noheader'],
-        { timeout: 5000, windowsHide: true, encoding: 'utf8' },
-        (err, stdout) => resolve(err ? '' : (stdout || '')));
-    });
-    const line = (out || '').split(/\r?\n/).find(Boolean) || '';
-    const cols = line.split(',').map((s) => s.trim());
-    name = cols[0] || '';
-    const m = (cols[1] || '').match(/\d+\.\d+/);
-    if (m) driver = m[0];
-  } catch (e) { /* no nvidia-smi */ }
-  nvidiaCache = { at: Date.now(), name, driver };
+  if (Date.now() - nvidiaCache.at < 4000) return nvidiaCache;
+  const { execFile } = require('child_process');
+  const query = async (fields) => new Promise((resolve) => {
+    execFile('nvidia-smi', ['--query-gpu=' + fields, '--format=csv,noheader,nounits'],
+      { timeout: 5000, windowsHide: true, encoding: 'utf8' },
+      (err, stdout) => resolve(err ? '' : (stdout || '')));
+  });
+  // One combined call: name, driver, used/free/total MB, GPU utilisation.
+  const out = await query('name,driver_version,memory.used,memory.free,memory.total,utilization.gpu');
+  const line = (out || '').split(/\r?\n/).find(Boolean) || '';
+  const cols = line.split(',').map((s) => s.trim());
+  const name = cols[0] || '';
+  const m = (cols[1] || '').match(/\d+\.\d+/);
+  const driver = m ? m[0] : null;
+  const gpus = [];
+  if (cols.length >= 5) {
+    const usedMB = parseFloat(cols[2]), freeMB = parseFloat(cols[3]), totalMB = parseFloat(cols[4]);
+    if (isFinite(totalMB) && totalMB > 0) {
+      gpus.push({ name, usedMB: isFinite(usedMB) ? usedMB : 0,
+        freeMB: isFinite(freeMB) ? freeMB : 0, totalMB,
+        util: isFinite(parseFloat(cols[5])) ? parseFloat(cols[5]) : 0 });
+    }
+  }
+  nvidiaCache = { at: Date.now(), name, driver, gpus };
   return nvidiaCache;
 }
 async function hasNvidia() {
@@ -489,6 +501,27 @@ function isCudaOom(text) {
   return /cudaMalloc failed|out of memory|cudaErrorMemoryAllocation|std::bad_alloc|(?:failed|unable) to allocate[^\r\n]{0,80}buffer|0xC0000135|STATUS_DLL_NOT_FOUND|no kernel image|cudaError|failed to load library|cudart64|cublas/i.test(String(text || ''));
 }
 
+// A single allocation for the model weights (a ~1-2.5 GiB contiguous block)
+// failed. Stepping -ngl down cannot shrink that block — the weights are one
+// buffer regardless of layer count — so each ladder rung would just spawn,
+// fail and crash again (users saw 5 dead starts and a long wait). Detect the
+// weight-buffer case and skip straight to the CPU rung.
+function isWeightBlockOom(text) {
+  const s = String(text || '');
+  const bigBlock = /allocating\s+(\d+(?:\.\d+)?)\s*(MiB|GiB)[^\n]*out of memory|(?:failed|unable) to allocate (?:CUDA\d+|Vulkan\d+) buffer of size (\d{9,})/i.exec(s);
+  if (!bigBiggerThan1GiB(bigBlock)) return false;
+  return /alloc_buffer|buffer of size|cudaMalloc failed|allocateMemory/i.test(s);
+}
+function bigBiggerThan1GiB(m) {
+  if (!m) return false;
+  if (m[1]) {
+    const n = Number(m[1]);
+    return (m[2] || '').toLowerCase() === 'gib' ? n >= 0.9 : n >= 900;
+  }
+  if (m[3]) return Number(m[3]) >= 900 * 1024 * 1024;
+  return false;
+}
+
 // Conservative default context length. Use *free* VRAM when the caller has it
 // (nvidia-smi), otherwise fall back to the card's total. A big KV cache on a
 // 6 GB card is a classic source of lazy OOM on the first chat message.
@@ -593,7 +626,15 @@ async function doStartEngine(modelPath, opts = {}) {
     ? opts.draftModel : '';
   const parallel = Math.max(1, Math.min(16, Number(opts.parallel) || 1));
   const flashAttn = !!opts.flashAttn;
-  const threads = Math.max(0, Math.min(64, Number(opts.threads) || 0));
+  // llama.cpp's own auto thread count (-1) under-selects on hybrid P+E CPUs:
+  // measured on a 20-logical-core i7, auto gave ~5 tok/s while 20 threads
+  // gave 12 tok/s. CPU-only inference is thread-bound, so default to all
+  // logical cores (capped at 32) when no explicit value is set. GPU offload
+  // keeps auto (0): the GPU is the bottleneck and extra host threads only add
+  // scheduler overhead. An explicit user value always wins.
+  const requestedThreads = Math.max(0, Math.min(64, Number(opts.threads) || 0));
+  const autoThreads = Math.max(1, Math.min(32, os.cpus().length || 4));
+  const threads = requestedThreads > 0 ? requestedThreads : (gpuLayers > 0 ? 0 : autoThreads);
   const mmproj = typeof opts.mmproj === 'string' && opts.mmproj && fs.existsSync(opts.mmproj)
     ? opts.mmproj : '';
   // ctx and -ngl are user-visible settings: reusing a server that ignored a
@@ -675,6 +716,7 @@ async function doStartEngine(modelPath, opts = {}) {
     return { ok: false, error: '引擎启动失败：' + e.message };
   }
   startingProc = proc;
+  const spawnAt = Date.now(); // for adaptive health-poll cadence
   proc.__mlRunSeq = runSeq;
   if (isProbe) probeProcs.set(runSeq, { proc, port, model: modelPath, startedAt: Date.now() });
 
@@ -718,7 +760,12 @@ async function doStartEngine(modelPath, opts = {}) {
     if (isCudaOom(error) && attempt < NGL_LADDER.length + 2) {
       let next = null;
       const lower = nextGpuLayers(gpuLayers);
-      if (effectiveLayers > 0 && lower !== null) {
+      // Weight block cannot fit (e.g. Windows commit limit exhausted): no
+      // -ngl value helps because the weights are allocated as one buffer.
+      // Skip the whole ladder and go straight to CPU — one fast retry.
+      if (isWeightBlockOom(error) && preference !== 'cpu') {
+        next = { gpuLayers: 0, ctx, backendPreference: 'cpu' };
+      } else if (effectiveLayers > 0 && lower !== null) {
         // Big contexts inflate the KV cache; shrink both pressure sources.
         const smallerCtx = ctx > 4096 ? Math.max(4096, Math.floor(ctx / 2)) : ctx;
         next = { gpuLayers: lower, ctx: smallerCtx, backendPreference: preference };
@@ -731,8 +778,13 @@ async function doStartEngine(modelPath, opts = {}) {
       if (next) {
         const retried = await doStartEngine(modelPath, { ...opts, ...next, _attempt: attempt + 1, _internal: true, _deadline: deadline, _generation: myGeneration });
         if (retried.ok) {
-          // Report the FINAL settings, not just this step of the ladder.
-          return { ...retried, message: '显存不足，已自动降级到 ' + (retried.gpuLayers || 0) + ' 层 / ' + (retried.ctx || ctx) + ' 上下文启动成功' };
+          // Report the FINAL settings, not just this step of the ladder. A
+          // failed single weight block usually means the Windows commit limit
+          // is exhausted (pagefile full), not that VRAM is short — say so.
+          const why = isWeightBlockOom(error)
+            ? '显卡权重块分配失败（可能是系统内存/页面文件不足）'
+            : '显存不足';
+          return { ...retried, message: why + '，已自动降级到 ' + (retried.gpuLayers || 0) + ' 层 / ' + (retried.ctx || ctx) + ' 上下文启动成功' };
         }
         return retried;
       }
@@ -748,6 +800,9 @@ async function doStartEngine(modelPath, opts = {}) {
     if (myGeneration >= 0 && myGeneration !== startGeneration) {
       proc.__mlStopped = true;
       if (startingProc === proc) startingProc = null;
+      // The exit handler returns early for __mlStopped procs, so without this
+      // a cancelled probe left a dead ChildProcess in probeProcs forever.
+      if (isProbe) probeProcs.delete(runSeq);
       try { proc.kill(); } catch (e) {}
       return { ok: false, error: '已取消', cancelled: true, runSeq };
     }
@@ -759,6 +814,7 @@ async function doStartEngine(modelPath, opts = {}) {
       if (cancelled) {
         proc.__mlStopped = true;
         if (startingProc === proc) startingProc = null;
+        if (isProbe) probeProcs.delete(runSeq);
         try { proc.kill(); } catch (e) {}
         return { ok: false, error: '已取消', cancelled: true, runSeq };
       }
@@ -777,6 +833,9 @@ async function doStartEngine(modelPath, opts = {}) {
         // resurrects itself as the running engine right after Stop.
         if (myGeneration >= 0 && myGeneration !== startGeneration) {
           proc.__mlStopped = true;
+          // Registered as a starting probe at the top — the exit handler
+          // skips __mlStopped procs, so delete here or the slot leaks.
+          if (isProbe) probeProcs.delete(runSeq);
           try { proc.kill(); } catch (e) {}
           if (startingProc === proc) startingProc = null;
           return { ok: false, error: '已取消', cancelled: true, runSeq };
@@ -815,7 +874,13 @@ async function doStartEngine(modelPath, opts = {}) {
         };
       }
     } catch (e) { lastErr = e.message; }
-    await new Promise((r) => setTimeout(r, 800));
+    // Adaptive poll: most models become ready within the first few seconds,
+    // so poll fast there (<=150ms) to cut the old fixed-800ms "ready but still
+    // waiting for the next tick" waste. After 8s, relax to 500ms so a slow
+    // CPU load / OOM ladder does not hammer the port. No behaviour changes —
+    // the same /health gate, generation checks and deadline still apply.
+    const waited = Date.now() - spawnAt;
+    await new Promise((r) => setTimeout(r, waited < 8000 ? 150 : 500));
   }
   return await fail('引擎启动超时' + (lastErr ? '（' + lastErr + '）' : '') + '\n' + log.slice(-400));
 }
@@ -965,7 +1030,7 @@ function vulkanInstalled() {
 module.exports = {
   detectEngines, startEngine, stopEngine, engineStatus, streamChat, abortChat,
   bundledEngineDir, installedCudaDir, vulkanInstalled, cudaCandidates, cudaVendorDirs,
-  hasCudaRuntime, nvidiaDriverVersion, cudaDriverWarning, driverMajor,
+  hasCudaRuntime, nvidiaInfo, nvidiaDriverVersion, cudaDriverWarning, driverMajor,
   defaultContext, suggestGpuLayers, isCudaOom, nextGpuLayers,
   portFree, pickPort, hasNvidia, pickEngine,
   engineCapabilities, resolveKvType, KV_TYPES,
