@@ -1,6 +1,8 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.6.0-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.0) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+[![Version](https://img.shields.io/badge/version-2.6.5-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.5) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+
+> **唯一官方仓库**：[github.com/i713650HX/modellodge](https://github.com/i713650HX/modellodge)。搜到的同名文章、modellodge.com 等站点跟本项目无关，安装包只认本仓库的 [Releases](https://github.com/i713650HX/modellodge/releases)，下载后按下面的 SHA256 核对。
 
 **本地大模型管理器 / Local LLM Model Manager（Windows）——下载、管理、运行 GGUF 模型，并一键变成 OpenAI 兼容 API 后端。**
 
@@ -57,6 +59,7 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 - 电脑操作：在对话里说需求，模型输出脚本，执行前弹窗让你确认；硬拦截格式化、删盘、关机
 - 联网搜索：打开开关后模型自己决定何时搜，真实来源链接和摘要显示在回答下面（数据去向见下方「隐私与联网」）
 - 软件下载：常用软件的官方原版直链，一键下载
+- 我的技能：把自己常用的提示词存成一键按钮（支持联网开关），点一下就带着它进对话；可随时增删
 
 ### 模型浏览器
 
@@ -68,6 +71,8 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 ### OpenAI 兼容 API 服务器 / 局域网聊天（v2.5.0 新增）
 
 设置 → 网络与下载 →「API 服务器」：打开开关后，Cherry Studio / Continue / Cursor 等任意 OpenAI 客户端填固定端口（默认 1234）即可调用本机引擎。
+
+导航第二页「开发者」集中展示服务状态、接口地址、访问令牌、已加载模型，以及当前支持的全部 OpenAI 兼容接口与一键复制调用示例；底部开发者日志可随时刷新查看（已脱敏，只存本机）。
 
 - **默认安全**：自动生成随机 token，请求必须带 `Authorization: Bearer <token>`，无 token 一律 401；默认只监听 `127.0.0.1`
 - **局域网模式**（显式 opt-in）：勾选后监听 `0.0.0.0`，同一 WiFi 下的手机 / 平板浏览器打开显示的地址，输入 token 即可流式聊天，推理跑在 PC 显卡上。内置单文件移动聊天页，手机端不用装 App
@@ -93,7 +98,7 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 
 ### 主程序
 
-下载 `ModelLodge-Setup-2.6.0.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.0 是当前正式版**：在 2.5.4 的全新三栏界面、AI 工具箱、工作台与办公导出之上，做了一轮彻底的正确性清理——启动中点停止能真正杀掉半加载的引擎、模型体检不再影响聊天正在用的引擎、下载「跳过已存在」不再误删文件、API 端口占用不再被误报成「运行中」、停止回答仍可重新生成、笔记导出不再带假的角色标题。从旧版升级的用户请直接装本版。
+下载 `ModelLodge-Setup-2.6.5.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.5 是当前正式版**：新增「开发者」页（本地 API 服务状态、接口列表、已加载模型与脱敏日志）和「我的技能」（自定义提示词一键工具），全界面默认浅色；同时修掉开发者日志只显示旧行、技能联网标志不复位、损坏技能数据崩溃等一系列 BUG。此前累积的引擎、下载、API 与工作台修复全部包含在内。从旧版升级的用户请直接装本版。
 
 **此前版本保留的修复**：全新三栏界面、AI 工具箱（4 类 14 张任务卡）、Markdown 真渲染 + 工作面板 + 笔记 + 知识库检索、Word/Excel/PDF 导出、四轮稳定性与安全加固；2.5.1 起升级不再清空配置、配置丢失会自动从磁盘找回模型目录；2.5.2 修好 mmproj 冒充主模型、默认显卡加速、停止后立即发新消息；2.5.3 首字响应提速约 6 倍（Qwen3 默认关闭深度思考，"你好"从 1966ms 降到 319ms，可在左侧勾选「深度思考」开启，思考过程实时显示在可折叠区块）。
 
@@ -108,19 +113,28 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 PowerShell 校验：
 
 ```powershell
-Get-FileHash "ModelLodge-Setup-2.6.0.exe" -Algorithm SHA256
+Get-FileHash "ModelLodge-Setup-2.6.5.exe" -Algorithm SHA256
 ```
 
 | 文件 | 大小（字节） | SHA256（预期值） |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.6.0.exe` | 98,273,845 | `20769fd7da600d59e9d3fbba5b9f694df40ad22727b62ed5c0d24180b4565cd5` |
+| `ModelLodge-Setup-2.6.5.exe` | 98,260,133 | `7253d20ef0c282295005bc39a059e2c6bfdf09a1fe3df464b573783941751949` |
 | `ModelLodge-CUDA12-Component.zip`（可选） | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
 
-两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.0)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
+两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.5)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
 
 ### CUDA 组件包（可选，仅 NVIDIA）
 
-主包不内置 CUDA 运行时（体积保持约 98 MB）。N 卡想要 CUDA 加速，按下面三步：
+**要不要下这 713 MB？** 看显卡和实际用途，别无脑下：
+
+| 情况 | 建议 |
+| --- | --- |
+| NVIDIA 显卡 + 驱动 525+，跑 7B 及以上模型，在意首字速度和长上下文 | **值得下**，CUDA 通常比 Vulkan 快一截 |
+| NVIDIA 显卡但驱动低于 525，或不打算折腾驱动 | **别下**，装了也不会启用，自动回退 Vulkan / CPU |
+| AMD / Intel 显卡 | **别下**，CUDA 包用不上，主包自带的 Vulkan 就是为你准备的 |
+| 只是偶尔聊几句、模型都在 7B 以下 | **可以先不下**，Vulkan / CPU 够用，省 713 MB 流量和磁盘 |
+
+主包不内置 CUDA 运行时（体积保持约 98 MB）。确认值得下之后，按下面三步：
 
 1. **下载**：设置 → CUDA 加速组件 →「下载 CUDA 组件包」，会用浏览器打开 Release 页面，下载 `ModelLodge-CUDA12-Component.zip`（约 713 MB，校验值见上表）。也可直接从左表链接手动下载。
 2. **导入**：回到设置页点「导入 CUDA 组件包」，选中刚下载的 zip。软件会校验 zip 内运行时文件（cudart / cublas / cublasLt）完整性与路径安全，然后解压到 `%APPDATA%\modellodge\cuda\`。
