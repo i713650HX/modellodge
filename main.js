@@ -13,6 +13,7 @@ const crashFollowup = require('./crash-followup');
 const modelInventory = require('./model-inventory');
 const modelLinks = require('./model-links');
 const contextFit = require('./context-fit');
+const skillPack = require('./skill-pack');
 
 let mainWindow;
 const APP_VERSION = app.getVersion();
@@ -320,6 +321,29 @@ app.whenReady().then(async () => {
     buildMenu();
     createTray();
   }
+  // ---- Wire advanced API features (routing / skills / dashboard) --------
+  // main.js owns secrets + settings, api-server stays Electron-free. Inject
+  // callbacks so the server can route to cloud providers and expose skills.
+  try {
+    apiServer.setProviderList(() => (appSettings.providers || []).map((p) => ({
+      id: String(p.id), name: String(p.name || p.id), model: String(p.model || 'local'),
+    })));
+    apiServer.setProviderResolver(async (id) => {
+      const provider = (appSettings.providers || []).find((p) => String(p.id) === String(id));
+      if (!provider) return null;
+      const checked = await validateProviderUrl(provider.baseUrl);
+      if (!checked.ok) return null;
+      return {
+        baseUrl: checked.url,
+        key: readSecret('provider:' + provider.id),
+        model: String(provider.model || 'local'),
+        pinnedAddresses: checked.addresses,
+      };
+    });
+    apiServer.setRouterConfig(appSettings.router || {});
+    apiServer.setSkills(loadApiSkills());
+  } catch (e) { logger.error('api feature wiring failed', e); }
+
   // Restore the OpenAI-compatible API server if the user left it enabled.
   try {
     const restored = await apiServer.restore({
@@ -1423,6 +1447,32 @@ try {
 } catch (e) { appSettings = {}; }
 // Older builds wrote the API token in plaintext here; capture it before the
 // settings object is rebuilt below, then migrate it into DPAPI-protected storage.
+// Skills are authored in the renderer (localStorage is their source of truth),
+// but the API server lives in the main process. The renderer pushes a sanitized
+// copy here on every save so /v1/models and skill:* routing stay in sync.
+const apiSkillsPath = path.join(app.getPath('userData'), 'api-skills.json');
+function loadApiSkills() {
+  try {
+    const data = loadJsonSafe(apiSkillsPath, []);
+    if (!Array.isArray(data)) return [];
+    return data.filter((s) => s && typeof s === 'object' && typeof s.name === 'string' && typeof s.prompt === 'string')
+      .slice(0, 100)
+      .map((s) => ({ name: String(s.name).slice(0, 40), desc: String(s.desc || '').slice(0, 120), prompt: String(s.prompt).slice(0, 20000) }));
+  } catch (_) { return []; }
+}
+function saveApiSkills(list) {
+  try {
+    const clean = Array.isArray(list)
+      ? list.filter((s) => s && typeof s.name === 'string' && typeof s.prompt === 'string')
+        .slice(0, 100)
+        .map((s) => ({ name: String(s.name).slice(0, 40), desc: String(s.desc || '').slice(0, 120), prompt: String(s.prompt).slice(0, 20000) }))
+      : [];
+    atomicWriteJson(apiSkillsPath, clean, true);
+    apiServer.setSkills(clean);
+    return clean.length;
+  } catch (e) { logger.error('saveApiSkills failed', e); return -1; }
+}
+
 const legacyApiToken = (appSettings.apiServer && appSettings.apiServer.token) || '';
 if (appSettings.scanDepth && appSettings.scanDepth >= 1 && appSettings.scanDepth <= 20) {
   scanDepth = appSettings.scanDepth;
@@ -1456,6 +1506,12 @@ ipcMain.handle('load-settings', async () => ({
   ),
   providers: Array.isArray(appSettings.providers) ? appSettings.providers : [],
   activeProvider: appSettings.activeProvider || '',
+  router: {
+    enabled: !!(appSettings.router && appSettings.router.enabled),
+    fast: (appSettings.router && appSettings.router.fast) || '__engine__',
+    strong: (appSettings.router && appSettings.router.strong) || '__engine__',
+    threshold: (appSettings.router && appSettings.router.threshold) || 3,
+  },
   onboardingDone: !!appSettings.onboardingDone,
   // CRITICAL: these must survive restarts. Missing/undefined => GPU ON,
   // thinking OFF, so a fresh or lost config always uses the fast path.
@@ -1524,7 +1580,24 @@ ipcMain.handle('save-settings', async (event, settings) => {
           keyRef: String(p.keyRef || '').slice(0, 80),
         }));
     }
+    // Refresh the API server's view of providers so routing targets resolve live.
+    if (apiServer.setProviderList) {
+      apiServer.setProviderList(() => (appSettings.providers || []).map((p) => ({
+        id: String(p.id), name: String(p.name || p.id), model: String(p.model || 'local'),
+      })));
+    }
     if (typeof settings.activeProvider === 'string') appSettings.activeProvider = settings.activeProvider;
+    // Intelligent routing config — validated, applied live to the API server.
+    if (settings.router && typeof settings.router === 'object') {
+      const modelRouter = require('./model-router');
+      const norm = modelRouter.normalizeRouter(settings.router);
+      const validIds = new Set((appSettings.providers || []).map((p) => String(p.id)));
+      if (norm.fast !== modelRouter.ENGINE_TARGET && !validIds.has(norm.fast)) norm.fast = modelRouter.ENGINE_TARGET;
+      if (norm.strong !== modelRouter.ENGINE_TARGET && !validIds.has(norm.strong)) norm.strong = modelRouter.ENGINE_TARGET;
+      if (norm.fallback !== modelRouter.ENGINE_TARGET && !validIds.has(norm.fallback)) norm.fallback = modelRouter.ENGINE_TARGET;
+      appSettings.router = norm;
+      apiServer.setRouterConfig(norm);
+    }
     if (typeof settings.onboardingDone === 'boolean') appSettings.onboardingDone = settings.onboardingDone;
     if (typeof settings.gpuEnabled === 'boolean') appSettings.gpuEnabled = settings.gpuEnabled;
     if (typeof settings.thinkingEnabled === 'boolean') appSettings.thinkingEnabled = settings.thinkingEnabled;
@@ -2458,6 +2531,73 @@ ipcMain.handle('cuda-pack-remove', async () => {
   } catch (e) {
     return { ok: false, error: e.message };
   }
+});
+
+// Custom skill packages: JSON / SKILL.md / ZIP. Prompts only — never executed.
+ipcMain.handle('skill-import', async () => {
+  try {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import skill package',
+      filters: [
+        { name: 'Skill package (json / md / zip)', extensions: ['json', 'md', 'markdown', 'zip'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (canceled || !filePaths || !filePaths.length) return { ok: false, canceled: true };
+    const skills = skillPack.parseSkillPackFile(filePaths[0]);
+    if (!skills.length) return { ok: false, error: 'No valid skills found in this package' };
+    return { ok: true, file: filePaths[0], skills };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('skill-export', async (_event, skills) => {
+  try {
+    if (!Array.isArray(skills) || !skills.length) return { ok: false, error: 'No skills to export' };
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export skill package',
+      defaultPath: 'modellodge-skills.json',
+      filters: [{ name: 'Skill package (json)', extensions: ['json'] }],
+    });
+    if (canceled || !filePath) return { ok: false, canceled: true };
+    atomicWrite(filePath, skillPack.buildSkillPack(skills));
+    return { ok: true, file: filePath, count: skills.length };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+// Sync renderer-authored skills into the main process so the API server can
+// expose them as skill:* models. Triggered after every skill save/import/delete.
+ipcMain.handle('skills-sync', async (_event, skills) => {
+  try { return { ok: true, count: saveApiSkills(skills) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+
+// Live request dashboard for the API server (in-memory ring buffer).
+ipcMain.handle('api-request-log', async (_event, opts) => {
+  try { return { ok: true, ...apiServer.requestLog(opts || {}) }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+
+// Export the current request log to a local CSV (UTF-8 BOM for Excel).
+ipcMain.handle('api-request-export', async (_event, opts) => {
+  try {
+    const r = apiServer.requestLog({ action: 'csv' });
+    if (!r || !r.ok) return { ok: false, error: 'csv generation failed' };
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export API request log',
+      defaultPath: 'ModelLodge-API-Log-' + stamp + '.csv',
+      filters: [{ name: 'CSV', extensions: ['csv'] }],
+    });
+    if (canceled || !filePath) return { ok: false, canceled: true };
+    fs.writeFileSync(filePath, r.csv, 'utf8');
+    logger.info('[api-log] exported ' + filePath);
+    return { ok: true, path: filePath };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // ---- OpenAI-compatible API server (stable port + token auth) ----
