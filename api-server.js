@@ -19,6 +19,8 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const engine = require('./engine');
+const router = require('./model-router');
+const reqLog = require('./api-request-log');
 // logger.js needs Electron's app; when running under plain node (audit scripts)
 // fall back to a no-op logger so the module stays testable.
 let logger;
@@ -32,6 +34,45 @@ let server = null;
 let lastServer = null;
 let cfg = { enabled: false, lan: false, port: 1234, token: '' };
 let lastError = '';
+
+// ---- Advanced routing / skills (injected by main.js) --------------------
+// api-server is deliberately kept free of Electron + secrets dependencies so
+// audit scripts can require it under plain node. main.js injects:
+//   setRouterConfig(cfgIn)        -> validated routing config
+//   setSkills(list)               -> skills exposed as skill:* virtual models
+//   setProviderResolver(fn)       -> async (id) => { baseUrl, key, model,
+//                                     pinnedAddresses } | null (SSRF-checked)
+// With no injection, behaviour is the original single-engine passthrough.
+let routeCfg = router.normalizeRouter({});
+let apiSkills = [];
+let providerResolver = null;
+const providerHealth = router.createHealth();
+
+function setRouterConfig(cfgIn) { routeCfg = router.normalizeRouter(cfgIn); return Object.assign({}, routeCfg); }
+function setSkills(list) { apiSkills = Array.isArray(list) ? list.slice(0, 100) : []; return apiSkills.length; }
+function setProviderResolver(fn) { providerResolver = typeof fn === 'function' ? fn : null; }
+
+function requestLog(opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  if (o.action === 'clear') { providerHealth.reset(); return reqLog.clear(); }
+  if (o.action === 'csv') return { ok: true, csv: reqLog.exportCsv(reqLog.list({ limit: 500 })) };
+  const filters = {};
+  for (const k of ['client', 'ok', 'tier', 'route', 'skill', 'q', 'limit']) {
+    if (o[k] !== undefined && o[k] !== '') filters[k] = o[k];
+  }
+  const stats = reqLog.stats();
+  return {
+    ok: true,
+    items: reqLog.list(filters),
+    stats,
+    routing: {
+      config: routeCfg,
+      health: providerHealth.snapshot(),
+      lastTier: stats.byTier,
+      skills: stats.bySkill,
+    },
+  };
+}
 
 const WEB_HTML = path.join(__dirname, 'renderer', 'lan-chat.html');
 
@@ -131,62 +172,266 @@ function serveWebPage(res) {
   }
 }
 
-// Forward an OpenAI-shaped request to the live llama-server. We do not parse
-// or rewrite the body: streaming SSE passes through byte-for-byte, so tool
-// calls and usage fields survive intact.
-function proxyToEngine(req, res, port, reqPath, search) {
-  let size = 0;
-  const chunks = [];
-  let destroyed = false;
-  req.on('data', (c) => {
-    size += c.length;
-    if (size > 16 * 1024 * 1024) {
-      destroyed = true;
-      sendJson(res, 413, { error: 'request too large' });
-      try { req.destroy(); } catch (_) {}
-      return;
-    }
-    chunks.push(c);
+// Buffer the incoming body (chat requests need it parsed for routing / skill
+// injection). 16 MB ceiling matches the old streaming guard.
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 16 * 1024 * 1024) { reject(new Error('request too large')); try { req.destroy(); } catch (_) {} return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', (e) => reject(e));
+    req.on('aborted', () => reject(new Error('aborted')));
   });
-  req.on('end', () => {
-    if (destroyed) return;
-    const body = Buffer.concat(chunks);
-    const headers = { 'Content-Type': req.headers['content-type'] || 'application/json', 'Content-Length': body.length };
-    // Only accept a local, numeric engine port we assigned ourselves.
-    const p = Number(port);
-    if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      return sendJson(res, 503, { error: { message: 'engine not ready', type: 'modellodge_error' } });
-    }
+}
+
+// Pull token usage out of a response body. Works for both a single JSON reply
+// and an SSE stream whose final chunk carries `usage` (OpenAI-compatible).
+function extractUsage(text) {
+  let prompt = 0; let completion = 0;
+  let m;
+  const reP = /"prompt_tokens"\s*:\s*(\d+)/g;
+  while ((m = reP.exec(text))) prompt = Math.max(prompt, Number(m[1]) || 0);
+  const reC = /"completion_tokens"\s*:\s*(\d+)/g;
+  while ((m = reC.exec(text))) completion = Math.max(completion, Number(m[1]) || 0);
+  if (!prompt && !completion) {
+    const rePT = /"input_tokens"\s*:\s*(\d+)/g;
+    while ((m = rePT.exec(text))) prompt = Math.max(prompt, Number(m[1]) || 0);
+    const reCT = /"output_tokens"\s*:\s*(\d+)/g;
+    while ((m = reCT.exec(text))) completion = Math.max(completion, Number(m[1]) || 0);
+  }
+  return { prompt, completion };
+}
+
+// Proxy a buffered request to an arbitrary OpenAI-compatible upstream (local
+// engine or cloud provider). Response bytes pass through untouched; we only
+// tee a copy to parse usage + status for the request dashboard.
+function proxyUpstream(req, res, target, body, logEntry, ao) {
+  const opt = ao && typeof ao === 'object' ? ao : {};
+  return new Promise((resolve) => {
+    const mod = target.protocol === 'https:' ? https : http;
+    const opts = {
+      host: target.host,
+      port: target.port || undefined,
+      path: target.path,
+      method: req.method,
+      headers: Object.assign({
+        'Content-Type': req.headers['content-type'] || 'application/json',
+        'Content-Length': body.length,
+      }, target.extraHeaders || {}),
+      timeout: 600000,
+    };
+    if (target.lookup) opts.lookup = target.lookup;
+    const respChunks = [];
     let upstreamRes = null;
-    const upstream = http.request({ host: '127.0.0.1', port: p, path: reqPath + (search || ''), method: req.method, headers }, (up) => {
-      upstreamRes = up;
-      const outHeaders = {};
-      for (const k of ['content-type', 'cache-control']) {
-        if (up.headers[k]) outHeaders[k] = up.headers[k];
+    let done = false;
+    const finalize = (statusOverride, errorText, retryable) => {
+      if (done) return;
+      done = true;
+      let usage = { prompt: 0, completion: 0 };
+      try { usage = extractUsage(Buffer.concat(respChunks).toString('utf8')); } catch (_) {}
+      const code = statusOverride || (upstreamRes ? upstreamRes.statusCode : 0) || 0;
+      const ok = code >= 200 && code < 300;
+      const ms = logEntry ? Date.now() - logEntry.at : 0;
+      if (!opt.deferLog && logEntry) {
+        reqLog.finish(logEntry, {
+          status: code, ok, ms, attempt: opt.attempt || 1,
+          promptTokens: usage.prompt, completionTokens: usage.completion,
+          error: errorText || '',
+        });
       }
-      res.writeHead(up.statusCode || 502, outHeaders);
-      up.pipe(res);
-    });
+      resolve({ ok, status: code, retryable: !!retryable, usage, ms, error: errorText || '' });
+    };
+    let upstream;
+    try {
+      upstream = mod.request(opts, (up) => {
+        upstreamRes = up;
+        const outHeaders = {};
+        for (const k of ['content-type', 'cache-control']) if (up.headers[k]) outHeaders[k] = up.headers[k];
+        if (logEntry && logEntry.tier) outHeaders['X-ModelLodge-Tier'] = logEntry.tier;
+        if (logEntry && logEntry.route) outHeaders['X-ModelLodge-Route'] = encodeURIComponent(logEntry.route);
+        if (logEntry && logEntry.reason) outHeaders['X-ModelLodge-Reason'] = encodeURIComponent(logEntry.reason);
+        res.writeHead(up.statusCode || 502, outHeaders);
+        up.on('data', (c) => { if (respChunks.length < 4000) respChunks.push(c); });
+        up.pipe(res);
+        up.on('end', () => finalize());
+      });
+    } catch (e) {
+      if (!opt.canRetry && !res.headersSent) {
+        sendJson(res, 502, { error: { message: 'bad upstream: ' + e.message, type: 'modellodge_error' } });
+      }
+      return finalize(502, e.message, true);
+    }
     upstream.on('error', (e) => {
-      if (!res.headersSent) sendJson(res, 502, { error: { message: 'engine unreachable: ' + e.message, type: 'modellodge_error' } });
-      else try { res.end(); } catch (_) {}
+      if (!opt.canRetry) {
+        if (!res.headersSent) sendJson(res, 502, { error: { message: 'upstream unreachable: ' + e.message, type: 'modellodge_error' } });
+        else try { res.end(); } catch (_) {}
+      }
+      finalize(502, e.message, true);
     });
-    // Client cancelled/left (e.g. Stop in Cherry Studio): tear down the
-    // upstream request too, otherwise llama-server keeps generating and holds
-    // GPU memory + a socket until it finishes or the 600s timeout fires.
     const killUpstream = () => {
       try { if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy(); } catch (_) {}
       try { if (!upstream.destroyed) upstream.destroy(); } catch (_) {}
     };
-    res.on('close', () => { if (!res.writableEnded) killUpstream(); });
+    res.on('close', () => { if (!res.writableEnded) { killUpstream(); finalize(0, 'client cancelled', false); } });
     req.on('aborted', killUpstream);
-    upstream.setTimeout(600000, () => { killUpstream(); });
+    upstream.setTimeout(600000, () => { killUpstream(); finalize(504, 'upstream timeout', true); });
     upstream.end(body);
   });
-  req.on('error', () => { if (!res.headersSent) try { sendJson(res, 400, { error: 'bad request' }); } catch (_) {} });
 }
 
-function handle(req, res) {
+function localTarget(port, reqPath, search) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  return { host: '127.0.0.1', port: p, protocol: 'http:', path: reqPath + (search || '') };
+}
+
+// Turn a router target descriptor into a concrete upstream target. Returns
+// null when a provider cannot be resolved (bad URL / revoked key / SSRF block).
+async function targetForDescriptor(tgt, json, p, search, st) {
+  if (!tgt || tgt.kind !== 'provider' || !providerResolver) {
+    return { target: localTarget(st.port, p, search), body: Buffer.from(JSON.stringify(json)) };
+  }
+  const pr = await providerResolver(tgt.id);
+  if (!pr || !pr.baseUrl) return null;
+  const u = new URL(pr.baseUrl.replace(/\/+$/, '') + '/chat/completions');
+  const out = Object.assign({}, json, { model: tgt.model });
+  return {
+    target: {
+      host: u.hostname,
+      port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80),
+      protocol: u.protocol,
+      path: u.pathname + u.search,
+      extraHeaders: { Authorization: 'Bearer ' + String(pr.key || '') },
+      lookup: pr.pinnedAddresses ? require('./net-guard').pinnedLookup(pr.pinnedAddresses) : undefined,
+    },
+    body: Buffer.from(JSON.stringify(out)),
+  };
+}
+
+// Parse X-ModelLodge-Args: a small JSON object of skill template variables.
+function headerArgs(req) {
+  const raw = String((req.headers && req.headers['x-modellodge-args']) || '');
+  if (!raw) return {};
+  try {
+    const v = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (_) {}
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (_) { return {}; }
+}
+
+// Handle a chat completion: skill virtual model -> template render -> route
+// decision -> proxy with automatic failover -> one dashboard entry.
+// `bodyOverride` is used by /v1/skills/invoke and by internal retries.
+async function handleChat(req, res, url, p, st, bodyOverride) {
+  let body = bodyOverride;
+  if (!body) {
+    try { body = await readBody(req); }
+    catch (e) { return sendJson(res, e.message === 'request too large' ? 413 : 400, { error: e.message }); }
+  }
+
+  let json = null;
+  try { json = JSON.parse(body.toString('utf8')); } catch (_) { /* opaque body: pass through */ }
+  if (!json) {
+    // Non-JSON body: preserve the original byte-for-byte engine passthrough.
+    const target = localTarget(st.port, p, url.search || '');
+    if (!target) return sendJson(res, 503, { error: { message: 'engine not ready', type: 'modellodge_error' } });
+    return proxyUpstream(req, res, target, body, null);
+  }
+
+  const messages = Array.isArray(json.messages) ? json.messages : [];
+  const requestedModel = String(json.model || '') || 'local';
+  const localModelName = String(st.model || 'local').split(/[\\/]/).pop().replace(/\.gguf$/i, '') || 'local';
+  const search = url.search || '';
+  const headers = req.headers || {};
+
+  // Skill virtual model (or explicit X-ModelLodge-Skill header) injects the
+  // rendered prompt as a system message. {{input}} uses the latest user text.
+  const skill = router.findSkill(apiSkills, headers['x-modellodge-skill'] || requestedModel);
+  let lastUser = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'user') { lastUser = typeof m.content === 'string' ? m.content : ''; break; }
+  }
+  let inputText = lastUser;
+  if (json.skill_input) { inputText = String(json.skill_input); delete json.skill_input; }
+  let args = headerArgs(req);
+  if (json.skill_args && typeof json.skill_args === 'object') { args = Object.assign({}, args, json.skill_args); delete json.skill_args; }
+  if (skill) {
+    json.messages = router.injectSkill(messages, skill, {
+      input: inputText, args, skills: apiSkills,
+    });
+    json.model = localModelName;
+  }
+  // Caller may pin a tier/target via headers even when routing is off — useful
+  // when Cherry knows a specific task needs the strong model.
+  const forceTier = String(headers['x-modellodge-tier'] || '').toLowerCase();
+  const forceTarget = String(headers['x-modellodge-target'] || '');
+  const forceOn = routeCfg.enabled || !!forceTier || !!forceTarget;
+
+  let decision = null;
+  let chain = [{ kind: 'engine', id: '', model: '', label: 'local engine' }];
+  if (forceOn) {
+    decision = router.routeDecision(json.messages, routeCfg, providerList(), {
+      forceTier: forceTier === 'fast' || forceTier === 'strong' ? forceTier : '',
+      forceTarget,
+      client: reqLog.clientFromUA(headers['user-agent']),
+      health: providerHealth,
+    });
+    chain = decision.chain;
+  }
+  const first = decision ? decision.primary : chain[0];
+  const entry = reqLog.start({
+    method: req.method, path: p, userAgent: headers['user-agent'],
+    ip: (req.socket && req.socket.remoteAddress) || '',
+    model: requestedModel, messages,
+    tier: decision ? decision.tier : '',
+    route: first.label, routeKind: first.kind,
+    reason: decision ? (decision.override || decision.reason) : '',
+    score: decision ? decision.score : 0,
+    tokensEstimated: decision ? decision.tokens : router.estimateTokens(lastUser),
+    skill: skill ? router.skillModel(skill) : '',
+  });
+
+  let last = { ok: false, status: 502, retryable: false, usage: { prompt: 0, completion: 0 }, error: 'no target' };
+  for (let i = 0; i < chain.length; i++) {
+    const tgt = chain[i];
+    let prepared = null;
+    try { prepared = await targetForDescriptor(tgt, json, p, search, st); }
+    catch (_) { prepared = null; }
+    if (!prepared || !prepared.target) {
+      if (tgt.kind === 'provider') providerHealth.record(tgt.id, false);
+      last = { ok: false, status: 502, retryable: true, usage: { prompt: 0, completion: 0 }, error: 'provider unavailable' };
+      continue;
+    }
+    const canRetry = i < chain.length - 1;
+    last = await proxyUpstream(req, res, prepared.target, prepared.body, entry, {
+      deferLog: canRetry, canRetry, attempt: i + 1,
+    });
+    if (tgt.kind === 'provider') providerHealth.record(tgt.id, last.ok);
+    if (last.ok || !last.retryable) break;
+  }
+  if (!entry.finished) {
+    reqLog.finish(entry, {
+      status: last.status || 502, ok: !!last.ok, ms: Date.now() - entry.at,
+      attempt: chain.length, promptTokens: last.usage.prompt,
+      completionTokens: last.usage.completion, error: last.error,
+    });
+  }
+}
+
+// Provider list is supplied by main.js via setProviderList(); optional.
+let providerList = () => [];
+function setProviderList(fn) { providerList = typeof fn === 'function' ? fn : () => []; }
+
+async function handle(req, res) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (_) { return sendJson(res, 400, { error: 'bad url' }); }
   const p = url.pathname;
@@ -197,7 +442,7 @@ function handle(req, res) {
   if (allowOrigin) {
     cors['Access-Control-Allow-Origin'] = allowOrigin;
     cors['Vary'] = 'Origin';
-    cors['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, X-API-Key';
+    cors['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, X-API-Key, X-ModelLodge-Tier, X-ModelLodge-Target, X-ModelLodge-Skill, X-ModelLodge-Args';
     cors['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
     cors['Access-Control-Max-Age'] = '600';
   }
@@ -227,27 +472,138 @@ function handle(req, res) {
   // it would land in that process's request log and in diagnostics dumps.
   if (url.searchParams.has('token')) url.searchParams.delete('token');
 
-  const allowed = ['/v1/models', '/v1/chat/completions', '/v1/completions', '/v1/embeddings'];
+  const allowed = ['/v1/models', '/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/skills', '/v1/skills/invoke'];
   if (!allowed.includes(p)) return sendJson(res, 404, { error: { message: 'not found', type: 'invalid_request_error' } });
 
   const st = engine.engineStatus();
-  if (!st.running) {
-    return sendJson(res, 503, { error: { message: 'No model loaded in ModelLodge. Load a GGUF in the chat view first.', type: 'modellodge_error' } });
-  }
+  const now = Math.floor(Date.now() / 1000);
 
-  if (p === '/v1/models' && req.method === 'GET') {
-    const name = String(st.model || 'local').split(/[\\/]/).pop().replace(/\.gguf$/i, '') || 'local';
+  // /v1/skills — discovery endpoint so clients can enumerate callable skills.
+  if (p === '/v1/skills' && req.method === 'GET') {
+    const skillCalls = reqLog.stats().bySkill;
     return sendJson(res, 200, {
       object: 'list',
-      data: [{ id: name, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'modellodge' }],
+      data: apiSkills.map((s) => {
+        const prompt = String(s.prompt || '');
+        const vars = new Set();
+        let vm;
+        const varRe = /\{\{args\.([a-z0-9_\u4e00-\u9fa5]+)\}\}/gi;
+        while ((vm = varRe.exec(prompt))) vars.add(vm[1]);
+        const sv = /\ \{\{skill:/.test(' ' + prompt);
+        return {
+          id: router.skillModel(s),
+          object: 'skill',
+          name: String(s.name || ''),
+          description: String(s.desc || ''),
+          variables: [...vars],
+          accepts_input: /\{\{input\}\}/i.test(prompt),
+          composes: !!sv,
+          calls: skillCalls[router.skillModel(s)] || 0,
+          created: now,
+          owned_by: 'modellodge',
+        };
+      }),
     });
+  }
+
+  // /v1/skills/invoke — direct workflow call: {"skill":"名称","input":"...","args":{...}}
+  // Returns a normal OpenAI chat-completion response so any OpenAI client can
+  // trigger a stored skill without knowing the skill: model convention.
+  if (p === '/v1/skills/invoke' && req.method === 'POST') {
+    let raw;
+    try { raw = await readBody(req); }
+    catch (e) { return sendJson(res, e.message === 'request too large' ? 413 : 400, { error: e.message }); }
+    let inv = null;
+    try { inv = JSON.parse(raw.toString('utf8')); } catch (_) {}
+    if (!inv || typeof inv !== 'object') {
+      return sendJson(res, 400, { error: { message: 'expected JSON body', type: 'invalid_request_error' } });
+    }
+    const sk = router.findSkill(apiSkills, inv.skill || inv.model || inv.id);
+    if (!sk) {
+      return sendJson(res, 404, { error: { message: 'unknown skill', type: 'invalid_request_error' } });
+    }
+    const msgs = Array.isArray(inv.messages) ? inv.messages.slice() : [];
+    const input = inv.input !== undefined ? inv.input : inv.prompt;
+    if (input !== undefined && input !== null && String(input)) {
+      msgs.push({ role: 'user', content: String(input) });
+    }
+    if (!msgs.length) {
+      return sendJson(res, 400, { error: { message: 'input or messages required', type: 'invalid_request_error' } });
+    }
+    const chatBody = Object.assign({}, inv, {
+      model: router.skillModel(sk),
+      messages: msgs,
+      skill_args: inv.args && typeof inv.args === 'object' ? inv.args : undefined,
+    });
+    delete chatBody.skill; delete chatBody.input; delete chatBody.prompt;
+    delete chatBody.args; delete chatBody.id;
+    const st2 = engine.engineStatus();
+    if (!st2.running) {
+      if (!(routeCfg.enabled && providerList().length)) {
+        return sendJson(res, 503, { error: { message: 'no model or cloud provider available', type: 'modellodge_error' } });
+      }
+      st2.port = 0;
+    }
+    return handleChat(req, res, url, '/v1/chat/completions', st2, Buffer.from(JSON.stringify(chatBody)));
+  }
+
+  const stReady = !!st.running;
+  // A chat request can still be served by a cloud provider even with no local
+  // GGUF loaded — but only when routing is on and a provider target exists.
+  const cloudOnly = routeCfg.enabled && providerList().length > 0;
+
+  if (p === '/v1/models' && req.method === 'GET') {
+    // Without a local model AND without cloud routing, keep the historical 503
+    // so clients clearly know nothing is loadable right now.
+    if (!stReady && !cloudOnly) {
+      return sendJson(res, 503, { error: { message: 'No model loaded in ModelLodge. Load a GGUF in the chat view first.', type: 'modellodge_error' } });
+    }
+    const name = String(st.model || 'local').split(/[\\/]/).pop().replace(/\.gguf$/i, '') || 'local';
+    const data = stReady
+      ? [{ id: name, object: 'model', created: now, owned_by: 'modellodge' }]
+      : [];
+    for (const s of apiSkills) {
+      data.push({ id: router.skillModel(s), object: 'model', created: now, owned_by: 'modellodge', description: String(s.desc || '') });
+    }
+    return sendJson(res, 200, { object: 'list', data });
+  }
+
+  if (!stReady && !cloudOnly) {
+    return sendJson(res, 503, { error: { message: 'No model loaded in ModelLodge. Load a GGUF in the chat view first.', type: 'modellodge_error' } });
   }
 
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
   if (p === '/v1/embeddings') {
     return sendJson(res, 501, { error: { message: 'embeddings are not exposed by this endpoint', type: 'modellodge_error' } });
   }
-  return proxyToEngine(req, res, st.port, p, url.search);
+  if (p === '/v1/chat/completions') {
+    // Cloud-only mode has no engine port: fabricate a target that handleChat
+    // will replace with the routed provider.
+    if (!stReady) st.port = 0;
+    return handleChat(req, res, url, p, st);
+  }
+  // /v1/completions keeps the original byte-for-byte passthrough (no routing).
+  if (!stReady) return sendJson(res, 503, { error: { message: 'engine not ready', type: 'modellodge_error' } });
+  const target = localTarget(st.port, p, url.search);
+  return proxyRaw(req, res, target, p, url.search);
+}
+
+// Legacy streaming passthrough for /v1/completions (body not buffered here).
+function proxyRaw(req, res, target, reqPath, search) {
+  return new Promise((resolve) => {
+    if (!target) { sendJson(res, 503, { error: 'engine not ready' }); return resolve(); }
+    const upstream = http.request({
+      host: target.host, port: target.port, path: reqPath + (search || ''),
+      method: req.method, headers: { 'Content-Type': req.headers['content-type'] || 'application/json' },
+    }, (up) => {
+      const out = {};
+      for (const k of ['content-type', 'cache-control']) if (up.headers[k]) out[k] = up.headers[k];
+      res.writeHead(up.statusCode || 502, out);
+      up.pipe(res);
+    });
+    upstream.on('error', (e) => { if (!res.headersSent) sendJson(res, 502, { error: e.message }); else try { res.end(); } catch (_) {} resolve(); });
+    req.pipe(upstream);
+  });
 }
 
 function stopServer() {
@@ -407,4 +763,8 @@ async function restore(saved) {
 
 module.exports = {
   configure, restore, status, regenerateToken, stopServer, startServer, randomToken,
+  // Advanced: routing / skills / request dashboard (injected by main.js).
+  setRouterConfig, setSkills, setProviderResolver, setProviderList, requestLog,
+  // Exposed for audit scripts.
+  extractUsage,
 };
