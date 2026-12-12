@@ -19,7 +19,10 @@ function buildDirective(evidence) {
   if (!evidence || !evidence.ok) {
     return '联网检索没有取得可用证据。涉及最新产品/型号/价格/年份时，直接回答「没有搜到可靠资料」，不要凭记忆编造具体型号、参数或数字。';
   }
-  const n = evidence.facts.length;
+  // Count the facts actually injected (keyFacts), not the raw scrape. Saying
+  // "现有 44 条证据" while only 14 reach the prompt made a 4B model hedge and
+  // invent "other" data it never received.
+  const n = (evidence.keyFacts && evidence.keyFacts.length) || evidence.facts.length;
   const s = evidence.sources.length;
   const gaps = evidence.gaps && evidence.gaps.length ? '\n资料未覆盖：' + evidence.gaps.join('；') + '。' : '';
   return [
@@ -173,9 +176,23 @@ function fallback(evidence, question) {
   // Turn atomic facts into a readable paragraph, NOT a pasted list of webpage
   // titles. The old format ("【..报价_参数_图片 s1】- .. s1") made users feel
   // they were being shown search results instead of an answer (2026-12-10).
+  // CRITICAL (2026-12-12): prefer keyFacts — the brain has already filtered
+  // out bare titles, kept every verified spec card, and balanced entities.
+  // Iterating raw evidence.facts here used to ship the SAME title garbage the
+  // prompt no longer contained, so a degraded answer looked worse than the
+  // streamed one and failed the E2E "citable fallback" assertion.
+  const srcById = new Map((evidence.sources || []).map((s) => [s.id, s]));
+  const verifiedFirst = (arr) => arr.slice().sort((a, b) => {
+    const av = srcById.get(a.sourceId) && srcById.get(a.sourceId).kind === 'verified' ? 0 : 1;
+    const bv = srcById.get(b.sourceId) && srcById.get(b.sourceId).kind === 'verified' ? 0 : 1;
+    return av - bv;
+  });
+  const pool = evidence.keyFacts && evidence.keyFacts.length
+    ? evidence.keyFacts
+    : verifiedFirst(evidence.facts || []);
   const seen = new Set();
   const items = [];
-  for (const f of evidence.facts) {
+  for (const f of verifiedFirst(pool)) {
     const clean = cleanFact(f.text);
     if (!isSubstantiveFact(clean)) continue;
     const key = clean.replace(/[\s。,,，]/g, '').toLowerCase().slice(0, 30);
@@ -185,7 +202,10 @@ function fallback(evidence, question) {
     if (items.length >= 10) break;
   }
   if (!items.length) {
-    return '联网检索到了相关资料，但摘要里没有可直接引用的具体信息。可以点下方「参考来源」看原文，或换个更具体的问题再问一次。';
+    // No substantive fact survived filtering. Never dump the raw title/HTML
+    // chrome here — that is the "搜出来一堆政府网站/百度百科标题" the user
+    // sees as a broken answer. Be honest instead, with a concrete next step.
+    return '这次联网搜到的网页没有能直接回答「' + String(question || '') + '」的可靠内容（搜到的多是导航页、百科或无关公告），所以没有拿它们拼凑答案。可以换个更具体的关键词再问一次，或点「重新生成」重试。';
   }
   let body = items.map((it) => it.text.replace(/[。.]$/, '') + ' [' + it.id + ']').join('；');
   if (!/[。！？]$/.test(body)) body += '。';
