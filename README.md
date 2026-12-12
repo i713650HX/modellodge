@@ -1,6 +1,6 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.6.5-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.5) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+[![Version](https://img.shields.io/badge/version-2.6.6-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.6) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
 
 > **唯一官方仓库**：[github.com/i713650HX/modellodge](https://github.com/i713650HX/modellodge)。搜到的同名文章、modellodge.com 等站点跟本项目无关，安装包只认本仓库的 [Releases](https://github.com/i713650HX/modellodge/releases)，下载后按下面的 SHA256 核对。
 
@@ -56,10 +56,13 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 ![工具说明与示例](docs/screenshots/06-tools-guide.png)
 
 - 文档解析：PDF / Word / Excel / PPT / TXT / CSV，拖进去直接问内容；读取前弹窗确认
-- 电脑操作：在对话里说需求，模型输出脚本，执行前弹窗让你确认；硬拦截格式化、删盘、关机
+- 电脑操作：在对话里说需求，模型输出的脚本/写入等敏感操作只生成「执行」卡片，点一下才弹确认框（不会自己蹦出来）；硬拦截格式化、删盘、关机
 - 联网搜索：打开开关后模型自己决定何时搜，真实来源链接和摘要显示在回答下面（数据去向见下方「隐私与联网」）
 - 软件下载：常用软件的官方原版直链，一键下载
-- 我的技能：把自己常用的提示词存成一键按钮（支持联网开关），点一下就带着它进对话；可随时增删
+- 我的技能：把自己常用的提示词存成一键按钮（支持联网开关），点一下就带着它进对话；可随时增删，也可导入 / 导出技能包（`.json` / `SKILL.md` / `.zip`），同名技能更新不重复；存的技能还会自动注册成 `skill:<名称>` 模型，供 Cherry Studio 等外部客户端一键触发
+- 智能模型路由：API 调用方只填一个地址，简单问题自动走小模型、复杂任务走大模型，阈值可调，无需手动切换；主服务商故障自动回退备用目标，连续失败自动熔断；也支持调用方用请求头强制指定
+- API 请求面板：实时查看谁在调、请求什么模型、走了哪条路由、多少 Token、成功还是失败；支持搜索/筛选、时间线、P95、详情展开与 CSV 导出（内存日志，不落盘不上传）
+- 办公模板库：会议纪要、周报、邮件、项目方案、PPT 大纲、复盘六个模板，一键使用或装成可被 API 调用的技能；当前会话可导出 Word / Excel / PDF / Markdown
 
 ### 模型浏览器
 
@@ -72,7 +75,11 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 
 设置 → 网络与下载 →「API 服务器」：打开开关后，Cherry Studio / Continue / Cursor 等任意 OpenAI 客户端填固定端口（默认 1234）即可调用本机引擎。
 
-导航第二页「开发者」集中展示服务状态、接口地址、访问令牌、已加载模型，以及当前支持的全部 OpenAI 兼容接口与一键复制调用示例；底部开发者日志可随时刷新查看（已脱敏，只存本机）。
+导航第二页「开发者」集中展示服务状态、接口地址、访问令牌、已加载模型，以及当前支持的全部 OpenAI 兼容接口与一键复制调用示例；底部开发者日志可随时刷新查看（已脱敏，只存本机）。开发者页还提供三块进阶能力：
+
+- **智能模型路由**：给简单 / 复杂任务各指定一个目标（本机模型或已配置的服务商），另可指定备用目标；按提示词复杂度与 token 估算自动分流，服务商连续失败会熔断并自动回退，调用方也可通过 `X-ModelLodge-Tier` / `X-ModelLodge-Target` 强制指定；响应头带 `X-ModelLodge-Tier` / `X-ModelLodge-Route` / `X-ModelLodge-Reason`
+- **API 请求面板**：实时显示调用方、请求模型、实际路由、Token、耗时、成败与聚合统计；支持关键词搜索、按调用方/成败筛选、最近一小时时间线、P50/P95、逐条判定详情与 CSV 导出；日志只在内存，不落盘不上传
+- **技能即工作流**：`skill:<名称>` 作为虚拟模型出现在 `/v1/models` 与 `/v1/skills`，外部客户端刷新模型列表即可一键触发；提示词支持 `{{input}}`、`{{args.名称}}`、`{{skill:名称}}` 变量与嵌套组合，还可 `POST /v1/skills/invoke` 直接传参调用
 
 - **默认安全**：自动生成随机 token，请求必须带 `Authorization: Bearer <token>`，无 token 一律 401；默认只监听 `127.0.0.1`
 - **局域网模式**（显式 opt-in）：勾选后监听 `0.0.0.0`，同一 WiFi 下的手机 / 平板浏览器打开显示的地址，输入 token 即可流式聊天，推理跑在 PC 显卡上。内置单文件移动聊天页，手机端不用装 App
@@ -98,7 +105,7 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 
 ### 主程序
 
-下载 `ModelLodge-Setup-2.6.5.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.5 是当前正式版**：新增「开发者」页（本地 API 服务状态、接口列表、已加载模型与脱敏日志）和「我的技能」（自定义提示词一键工具），全界面默认浅色；同时修掉开发者日志只显示旧行、技能联网标志不复位、损坏技能数据崩溃等一系列 BUG。此前累积的引擎、下载、API 与工作台修复全部包含在内。从旧版升级的用户请直接装本版。
+下载 `ModelLodge-Setup-2.6.6.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.6 是当前正式版**：把 ModelLodge 从本地模型管理器推进为「本地 AI 调度中枢」——新增智能模型路由（按复杂度自动分流 + 备用节点 + 熔断 + header 强制指定）、API 请求面板（实时请求、筛选、P50/P95、CSV 导出）、技能即 API 工作流（每个技能注册为 `skill:<名称>` 模型，可被 Cherry Studio 等客户端直接调用，支持 `{{input}}`/`{{args.x}}`/`{{skill:x}}` 嵌套与技能包导入导出）、办公模板库（会议纪要/周报/商务邮件/项目方案/PPT 大纲/复盘）；并大修了联网对话质量（核验事实优先、过滤网页标题与百科报价站、统一证据口径、修掉数字词干误判）。脚本/文件类工具改为手动「执行」卡片，不再自动弹原生确认框。此前 2.6.5 的开发者页、自定义技能、默认浅色及所有累积修复全部包含在内。从旧版升级的用户请直接装本版。
 
 **此前版本保留的修复**：全新三栏界面、AI 工具箱（4 类 14 张任务卡）、Markdown 真渲染 + 工作面板 + 笔记 + 知识库检索、Word/Excel/PDF 导出、四轮稳定性与安全加固；2.5.1 起升级不再清空配置、配置丢失会自动从磁盘找回模型目录；2.5.2 修好 mmproj 冒充主模型、默认显卡加速、停止后立即发新消息；2.5.3 首字响应提速约 6 倍（Qwen3 默认关闭深度思考，"你好"从 1966ms 降到 319ms，可在左侧勾选「深度思考」开启，思考过程实时显示在可折叠区块）。
 
@@ -113,15 +120,15 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 PowerShell 校验：
 
 ```powershell
-Get-FileHash "ModelLodge-Setup-2.6.5.exe" -Algorithm SHA256
+Get-FileHash "ModelLodge-Setup-2.6.6.exe" -Algorithm SHA256
 ```
 
 | 文件 | 大小（字节） | SHA256（预期值） |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.6.5.exe` | 98,260,133 | `7253d20ef0c282295005bc39a059e2c6bfdf09a1fe3df464b573783941751949` |
+| `ModelLodge-Setup-2.6.6.exe` | 98,265,323 | `2a615244ee0df31f01ac504afb09a9422ece2bf5ad8608742cb5aa5c0280b7ef` |
 | `ModelLodge-CUDA12-Component.zip`（可选） | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
 
-两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.5)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
+两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.6)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
 
 ### CUDA 组件包（可选，仅 NVIDIA）
 
