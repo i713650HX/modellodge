@@ -2758,3 +2758,167 @@ button.ai-tool:active { transform: translateY(0); }
 :root[data-theme="light"] .chat-main:has(.chat-welcome) .composer-card .chat-attach-btn,
 :root[data-theme="light"] .chat-main:has(.chat-welcome) .composer-card .chat-attach-hint { color: var(--text-secondary) !important; }
 :root[data-theme="light"] .chat-main:has(.chat-welcome) .composer-card .chat-attach-btn:hover { background: var(--hover-bg) !important; }
+
+/* ===== POLISH v22.0 — skill pack import/export (reversible) ==============
+   2026-12-11: skill section gains pack import/export controls. Theme vars only,
+   scoped to #tool-skills so the rest of the UI is untouched. */
+#tool-skills .tool-card-head { align-items: flex-start; }
+.skill-head-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.skill-head-actions button { white-space: nowrap; }
+.skill-import-hint {
+  margin: -4px 0 12px; font-size: 11px; line-height: 1.6; color: var(--text-tertiary);
+}
+.skill-badge-imported {
+  background: var(--accent-soft); color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+@media (max-width: 720px) {
+  #tool-skills .tool-card-head { flex-direction: column; gap: 10px; }
+  .skill-head-actions { justify-content: flex-start; }
+}
+
+/* ===== POLISH v23 — smart routing, skill API, request dashboard =====
+   2026-12-11. All theme-variable based; light/dark adaptive. Reversible. */
+.dev-card-desc { font-size: 12.5px; color: var(--text-secondary); line-height: 1.7; margin: 0 0 16px; }
+
+/* Toggle switch */
+.dev-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: 0 0 auto; }
+.dev-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 2; }
+.dev-switch-track {
+  position: absolute; inset: 0; background: var(--border-strong); border-radius: 999px;
+  transition: background .18s ease;
+}
+.dev-switch-track::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+  background: #fff; border-radius: 50%; box-shadow: 0 1px 3px rgba(0,0,0,.25);
+  transition: transform .18s ease;
+}
+.dev-switch input:checked + .dev-switch-track { background: var(--accent); }
+.dev-switch input:checked + .dev-switch-track::after { transform: translateX(18px); }
+
+/* Routing config grid */
+.dev-route-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
+.dev-field { display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; color: var(--text-secondary); }
+.dev-field select {
+  font: inherit; font-size: 12.5px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border-strong); border-radius: 7px; padding: 8px 10px; cursor: pointer;
+}
+.dev-field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10,132,255,.12); }
+.dev-range-row { display: flex; align-items: center; gap: 12px; }
+.dev-range-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+.dev-range-row b { min-width: 20px; text-align: center; font-size: 12.5px; color: var(--accent); }
+.dev-route-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+.dev-route-preview { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+/* Skill API list */
+.dev-skill-list { display: flex; flex-direction: column; gap: 8px; }
+.dev-skill-empty { font-size: 12.5px; color: var(--text-tertiary); line-height: 1.7; padding: 12px 0; }
+.dev-skill-item {
+  display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+  background: var(--hover-bg); border: 1px solid var(--border); border-radius: 8px;
+}
+.dev-skill-item code {
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600;
+  color: var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 3px 9px; white-space: nowrap;
+}
+.dev-skill-item span { font-size: 12px; color: var(--text-secondary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Request dashboard stats */
+.dev-req-actions { display: flex; align-items: center; gap: 10px; }
+.dev-auto-row { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-secondary); cursor: pointer; }
+.dev-auto-row input { accent-color: var(--accent); }
+.req-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.req-stat {
+  display: flex; flex-direction: column; gap: 4px; padding: 12px 14px;
+  background: var(--hover-bg); border: 1px solid var(--border); border-radius: 10px;
+}
+.req-stat b { font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.1; }
+.req-stat span { font-size: 11px; color: var(--text-tertiary); }
+.req-stat-bad b { color: var(--danger); }
+.req-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+.req-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.req-table th {
+  text-align: left; font-weight: 650; color: var(--text-secondary); background: var(--hover-bg);
+  padding: 9px 12px; white-space: nowrap; border-bottom: 1px solid var(--border);
+}
+.req-table td { padding: 8px 12px; color: var(--text-secondary); border-bottom: 1px solid var(--border); white-space: nowrap; }
+.req-table tr:last-child td { border-bottom: none; }
+.req-table tbody tr:hover { background: var(--hover-bg); }
+.req-mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; color: var(--text); }
+.req-ok { color: #18803f; font-weight: 600; }
+.req-fail { color: var(--danger); font-weight: 600; }
+:root[data-theme="dark"] .req-ok { color: #6ddb9a; }
+.req-empty { text-align: center; color: var(--text-tertiary); padding: 22px 12px !important; white-space: normal !important; }
+
+@media (max-width: 720px) {
+  .dev-route-grid { grid-template-columns: 1fr; }
+  .req-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dev-route-foot { flex-direction: column; align-items: flex-start; }
+}
+
+/* ===== POLISH v24 — routing diagnostics, request filters, office library =====
+   2026-12-11. Theme-variable based, light/dark adaptive. Reversible. */
+.dev-route-diag {
+  margin-top: 12px; padding: 8px 12px; font-size: 11.5px; color: var(--text-secondary);
+  background: var(--hover-bg); border: 1px solid var(--border); border-radius: 8px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.dev-route-diag-warn { color: var(--danger); border-color: var(--danger); }
+.dev-skill-vars {
+  margin-left: 8px; padding: 2px 6px; border-radius: 5px; font-size: 10.5px;
+  color: var(--accent); background: var(--accent-soft); font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.dev-skill-calls { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; }
+
+.req-filter-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.req-filter-row input[type="text"] {
+  flex: 1; min-width: 160px; font: inherit; font-size: 12px; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border-strong); border-radius: 7px; padding: 7px 10px;
+}
+.req-filter-row input[type="text"]:focus { outline: none; border-color: var(--accent); }
+.req-filter-row select {
+  font: inherit; font-size: 12px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border-strong); border-radius: 7px; padding: 7px 8px;
+}
+.req-timeline {
+  display: flex; align-items: flex-end; gap: 3px; height: 42px; padding: 4px 8px;
+  background: var(--hover-bg); border: 1px solid var(--border); border-radius: 9px; margin-bottom: 12px;
+}
+.req-bar { flex: 1; min-width: 4px; max-width: 34px; background: var(--accent); border-radius: 3px 3px 0 0; opacity: .72; }
+.req-bar-fail { background: var(--danger); }
+.req-stats { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.req-stat small { font-size: 10px; color: var(--text-tertiary); }
+.req-row { cursor: pointer; }
+.req-detail {
+  margin-top: 12px; padding: 12px 14px; background: var(--hover-bg);
+  border: 1px solid var(--border); border-radius: 10px; font-size: 12px;
+}
+.req-detail-title { font-weight: 650; color: var(--text); margin-bottom: 8px; }
+.req-detail-row { line-height: 1.7; color: var(--text-secondary); }
+.req-detail-row b { color: var(--text); }
+.req-detail-prompt {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  color: var(--text-secondary); line-height: 1.6; word-break: break-word;
+}
+
+.office-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.office-card {
+  display: flex; flex-direction: column; gap: 6px; padding: 14px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+  transition: border-color .16s ease, transform .16s ease;
+}
+.office-card:hover { border-color: var(--accent); transform: translateY(-2px); }
+.office-card-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 8px; }
+.office-card-actions button { flex: 1; }
+.office-export-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px;
+  padding-top: 14px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--text-secondary);
+}
+@media (max-width: 900px) {
+  .req-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .office-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .office-grid { grid-template-columns: 1fr; }
+}
