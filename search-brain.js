@@ -216,15 +216,27 @@ async function research(question, opts = {}) {
 
   const uniqueFacts = dedupeFacts(facts);
 
-  // Stage E: gaps — entities we have no verified facts for.
+  // Stage E: gaps — only report an entity as uncovered when NO fact at all
+  // mentions it. Old code compared raw "5090V2" against text saying
+  // "5090 D v2", produced a false "资料未明确覆盖 5090V2", and the model
+  // dutifully wrote that lie into the answer. Normalise before comparing.
   const gaps = [];
   for (const e of analysis.entities) {
-    const covered = uniqueFacts.some((f) => f.text.toLowerCase().includes(e.toLowerCase()));
+    const ne = normEntity(e);
+    // Match either the whole normalised token (5090V2) or its digits+family
+    // stem (5090) against verified facts saying "5090 D v2". Without the stem
+    // check, spelling variants produce a false "未覆盖 5090V2" that the model
+    // then repeats as if it were fact.
+    const stem = (ne.match(/\d{3,5}/) || [])[0] || '';
+    const covered = uniqueFacts.some((f) => {
+      const nf = normEntity(f.text);
+      return nf.includes(ne) || (stem && nf.includes(stem));
+    });
     if (!covered) gaps.push('资料未明确覆盖 ' + e);
   }
   if (!anyOk && !verifiedHits.length) warnings.push('网络检索失败，且没有可直接引用的核验资料');
 
-  return {
+  const pack = {
     ok: uniqueFacts.length > 0,
     question: String(question || ''),
     analysis,
@@ -234,6 +246,16 @@ async function research(question, opts = {}) {
     gaps,
     warnings,
   };
+  // Pre-select the facts that will actually be shown to the model. Keeping
+  // this on the pack makes renderEvidence / directive / audits consistent —
+  // nobody re-slices the raw list with different rules.
+  pack.keyFacts = selectFacts(pack);
+  // ok must reflect USABLE evidence, not raw scrape count. When every "fact"
+  // was a bare title / government notice / shopping chrome, keyFacts is empty:
+  // declaring ok=true here would tell the model "real evidence attached" while
+  // renderEvidence returns '' and the fallback dumped the very junk we filtered.
+  pack.ok = pack.keyFacts.length > 0;
+  return pack;
 }
 
 // Render the pack into a compact block for the model prompt. Unlike the old
@@ -259,20 +281,100 @@ function isSubstantiveFact(text) {
   return hasSpec;
 }
 
+// ---- 4. Fact selection: WHAT actually reaches the model -------------------
+// The raw facts[] list is deliberately broad (every page contributes candidate
+// sentences). Deciding which of them reach the prompt needs POLICY, not array
+// position. The old code took facts.slice(0, 14) after a loose filter, so a
+// wall of page titles ("【RTX 5090】报价_参数_图片", "百度百科") pushed the
+// verified spec cards past the cut — the model never saw V2's 24GB and wrote
+// "资料未明确覆盖 5090V2" even though the data was right there. This is the
+// single fix for that whole class of "明明搜到了却说没搜到" complaints.
+function normEntity(s) { return String(s || '').replace(/[\s\-_.·]/g, '').toUpperCase(); }
+
+// A "fact" that is really just a search-result title or site chrome. Feeding
+// these to a 4B model wastes prefill and invites it to copy "报价_参数_图片".
+function isBareTitle(text, source) {
+  const t = String(text || '').trim().replace(/[。.]$/, '');
+  if (source && t === String(source.title || '').trim()) return true;
+  const CHROME_RE = /(报价[__]|报价及图片|参数_图片|图片大全|_百度百科|论坛|Graphics Cards|GPU Database|显卡科普|产品中心|产品数据中心|报价走势|首发评测|深度对比：|行情)/i;
+  const HAS_SPEC = /\d+\s?(GB|MB|TB|W|nm|核心|线程|Hz|MHz|TOPS|TFLOPS)/i.test(t);
+  return CHROME_RE.test(t) && !HAS_SPEC;
+}
+
+// Sources that are page titles / shopping portals / encyclopaedia stubs carry
+// no answer value. Demote them in the roster shown to the model so it cannot
+// cite "百度百科" or "报价及图片" as if they were evidence.
+function isWeakSource(source) {
+  if (!source) return true;
+  if (source.kind === 'verified') return false;
+  const text = ((source.title || '') + ' ' + (source.url || '')).toLowerCase();
+  return /(百度百科|baike\.|wikipedia|_百度|报价|中关村在线|zol\.com|京东|jd\.com|淘宝|天猫|商城)/.test(text);
+}
+
+// Choose a balanced, high-signal fact set. Verified registry facts are always
+// kept (they are human-checked spec cards); web facts are filtered for real
+// substance and distributed round-robin across the question's entities so a
+// three-way comparison gets all three, not twenty lines about the first card.
+function selectFacts(evidence, opts = {}) {
+  const facts = (evidence && evidence.facts) || [];
+  const sources = (evidence && evidence.sources) || [];
+  const srcById = new Map(sources.map((s) => [s.id, s]));
+  const entities = ((evidence && evidence.analysis && evidence.analysis.entities) || [])
+    .map(normEntity).filter(Boolean);
+  const maxFacts = opts.maxFacts || 20;
+
+  const verifiedFacts = [];
+  const webFacts = [];
+  for (const f of facts) {
+    const s = srcById.get(f.sourceId);
+    if (s && s.kind === 'verified') { verifiedFacts.push(f); continue; }
+    if (isBareTitle(f.text, s)) continue;
+    if (!isSubstantiveFact(f.text)) continue;
+    webFacts.push(f);
+  }
+
+  // Round-robin by entity. A fact is attributed to the entity it names; facts
+  // naming no entity go to a neutral bucket that fills leftover slots.
+  const buckets = new Map(entities.map((e) => [e, []]));
+  const neutral = [];
+  for (const f of webFacts) {
+    const nf = normEntity(f.text);
+    const hit = entities.find((e) => nf.includes(e) || (e.length >= 4 && nf.includes(e.slice(0, 4))));
+    if (hit) buckets.get(hit).push(f); else neutral.push(f);
+  }
+  const orderedWeb = [];
+  let added = true;
+  while (added && orderedWeb.length < maxFacts) {
+    added = false;
+    for (const arr of [...buckets.values(), neutral]) {
+      if (arr.length && orderedWeb.length < maxFacts) { orderedWeb.push(arr.shift()); added = true; }
+    }
+  }
+
+  // Verified first (always complete), then balanced web facts. Dedupe on the
+  // normalised sentence so these same phrases are not repeated twice.
+  const seen = new Set();
+  const picked = [];
+  for (const f of verifiedFacts.concat(orderedWeb)) {
+    const key = String(f.text || '').replace(/\s|。|,|，/g, '').toLowerCase().slice(0, 40);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    picked.push(f);
+    if (picked.length >= maxFacts) break;
+  }
+  return picked;
+}
+
 function renderEvidence(evidence) {
   if (!evidence || !evidence.facts || !evidence.facts.length) return '';
-  // Prefill cost on a 4B local model is dominated by prompt length. Cap the
-  // source roster and the fact list so "开始出字" is not delayed by thousands
-  // of tokens of low-value snippets. Verified facts and cited sources survive.
-  const MAX_SOURCES = 12;
-  const MAX_FACTS = 14;
-  const substantive = evidence.facts.filter((f) => (
-    (evidence.sources || []).some((s) => s.id === f.sourceId && s.kind === 'verified')
-    || isSubstantiveFact(f.text)
-  ));
-  const usedFacts = (substantive.length ? substantive : evidence.facts).slice(0, MAX_FACTS);
+  const usedFacts = (evidence.keyFacts && evidence.keyFacts.length
+    ? evidence.keyFacts : selectFacts(evidence)).slice(0, 20);
+  if (!usedFacts.length) return ''; // no usable evidence — do not emit an empty shell
   const usedIds = new Set(usedFacts.map((f) => f.sourceId));
-  const roster = (evidence.sources || []).filter((s) => usedIds.has(s.id)).slice(0, MAX_SOURCES);
+  const usedSources = (evidence.sources || []).filter((s) => usedIds.has(s.id));
+  const strong = usedSources.filter((s) => !isWeakSource(s));
+  const weak = usedSources.filter(isWeakSource);
+  const roster = strong.concat(weak).slice(0, 14);
   const lines = ['【可用证据 · 仅限以下内容可用于回答】'];
   for (const s of roster) {
     const tag = s.kind === 'verified' ? '核验事实源（' + s.checkedAt + ' 核对，非实时搜索）' : '网页';
@@ -289,4 +391,4 @@ function renderEvidence(evidence) {
   return lines.join('\n');
 }
 
-module.exports = { analyse, plan, research, renderEvidence, factsFromResult, dedupeFacts, isRelevantSource, isSubstantiveFact };
+module.exports = { analyse, plan, research, renderEvidence, selectFacts, factsFromResult, dedupeFacts, isRelevantSource, isSubstantiveFact };
