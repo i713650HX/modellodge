@@ -1109,6 +1109,8 @@ const DEV_ENDPOINTS = [
   { method: 'POST', path: '/v1/chat/completions', descKey: 'dev.ep.chat' },
   { method: 'POST', path: '/v1/completions', descKey: 'dev.ep.completions' },
   { method: 'POST', path: '/v1/embeddings', descKey: 'dev.ep.embeddings' },
+  { method: 'GET', path: '/v1/skills', descKey: 'dev.ep.skills' },
+  { method: 'POST', path: '/v1/skills/invoke', descKey: 'dev.ep.invoke' },
 ];
 
 let devInitialized = false;
@@ -1209,16 +1211,365 @@ async function refreshDeveloperLogs() {
   } catch (e) { box.textContent = t('dev.noLogs') + ': ' + e.message; }
 }
 
+// ===== Smart routing config =============================================
+let routeSettings = { enabled: false, fast: '__engine__', strong: '__engine__', fallback: '__engine__', threshold: 3 };
+
+// Settings are loaded async; a lightweight cache lets the <select> render
+// helpers stay synchronous. Refreshed every time the dev view opens.
+let _devSettingsCache = null;
+function routeOptions() {
+  const s = _devSettingsCache || {};
+  const providers = s.providers || [];
+  const opts = [{ v: '__engine__', label: t('route.localEngine') || '本机已加载模型' }];
+  for (const p of providers) {
+    opts.push({ v: String(p.id), label: (p.name || p.id) + (p.model ? ' · ' + p.model : '') });
+  }
+  return opts;
+}
+
+function fillRouteSelect(el, selected) {
+  if (!el) return;
+  const opts = routeOptions(selected);
+  el.innerHTML = '';
+  for (const o of opts) {
+    const option = document.createElement('option');
+    option.value = o.v; option.textContent = o.label;
+    if (o.v === selected) option.selected = true;
+    el.appendChild(option);
+  }
+}
+
+async function refreshRoutePanel() {
+  try {
+    const s = await ML.loadSettings();
+    _devSettingsCache = s || {};
+    routeSettings = Object.assign({}, routeSettings, (s && s.router) || {});
+  } catch (_) {}
+  const enabledEl = document.getElementById('route-enabled');
+  const fastEl = document.getElementById('route-fast');
+  const strongEl = document.getElementById('route-strong');
+  const fallbackEl = document.getElementById('route-fallback');
+  const thEl = document.getElementById('route-threshold');
+  const thVal = document.getElementById('route-threshold-val');
+  if (enabledEl) enabledEl.checked = !!routeSettings.enabled;
+  fillRouteSelect(fastEl, routeSettings.fast);
+  fillRouteSelect(strongEl, routeSettings.strong);
+  fillRouteSelect(fallbackEl, routeSettings.fallback || '__engine__');
+  if (thEl) thEl.value = String(routeSettings.threshold || 3);
+  if (thVal) thVal.textContent = String(routeSettings.threshold || 3);
+  updateRoutePreview();
+  refreshRouteDiag();
+}
+
+// Live routing diagnostics: which tier actually fired, and whether a provider
+// is currently held back by the circuit breaker.
+async function refreshRouteDiag() {
+  const box = document.getElementById('route-diag');
+  if (!box || !ML.apiRequestLog) return;
+  try {
+    const r = await ML.apiRequestLog({ limit: 1 });
+    const routing = (r && r.routing) || {};
+    const tiers = routing.lastTier || {};
+    const health = routing.health || {};
+    const open = Object.keys(health).filter((k) => health[k] && health[k].until && health[k].until > Date.now());
+    const bits = [];
+    bits.push((t('route.diagFast') || '简单') + ': ' + (tiers.fast || 0));
+    bits.push((t('route.diagStrong') || '复杂') + ': ' + (tiers.strong || 0));
+    if (open.length) bits.push((t('route.circuit') || '熔断中') + ': ' + open.join(', '));
+    box.textContent = bits.join('  ·  ');
+    box.classList.toggle('dev-route-diag-warn', open.length > 0);
+  } catch (_) { /* best effort */ }
+}
+
+function updateRoutePreview() {
+  const preview = document.getElementById('route-preview');
+  if (!preview) return;
+  const nameOf = (v) => {
+    if (!v || v === '__engine__') return t('route.localEngine') || '本机模型';
+    const list = ((_devSettingsCache || {}).providers) || [];
+    const p = list.find((x) => String(x.id) === String(v));
+    return p ? (p.name || p.id) : String(v);
+  };
+  preview.textContent = (t('route.preview') || '简单 → {fast} ｜ 复杂 → {strong}')
+    .replace('{fast}', nameOf((document.getElementById('route-fast') || {}).value))
+    .replace('{strong}', nameOf((document.getElementById('route-strong') || {}).value));
+}
+
+function saveRoutePanel() {
+  const enabled = !!(document.getElementById('route-enabled') || {}).checked;
+  const fast = (document.getElementById('route-fast') || {}).value || '__engine__';
+  const strong = (document.getElementById('route-strong') || {}).value || '__engine__';
+  const fallback = (document.getElementById('route-fallback') || {}).value || '__engine__';
+  const threshold = Number((document.getElementById('route-threshold') || {}).value) || 3;
+  (async () => {
+    try {
+      const s = await ML.loadSettings();
+      s.router = { enabled, fast, strong, fallback, threshold };
+      await ML.saveSettings(s);
+      routeSettings = s.router;
+      showToast(t('route.saved') || '路由配置已保存');
+    } catch (e) { showToast(e.message); }
+  })();
+}
+
+// ===== Skill-as-API workflow ============================================
+async function renderDevSkills() {
+  const box = document.getElementById('dev-skill-list');
+  if (!box) return;
+  let skills = [];
+  try { skills = JSON.parse(localStorage.getItem('modellodge.customSkills') || '[]'); } catch (_) {}
+  if (!Array.isArray(skills)) skills = [];
+  box.innerHTML = '';
+  if (!skills.length) {
+    const empty = document.createElement('div');
+    empty.className = 'dev-skill-empty';
+    empty.textContent = t('skillapi.empty') || '还没有技能。到「工作工具箱 → 我的技能」新增，保存后会自动出现在这里。';
+    box.appendChild(empty);
+    return;
+  }
+  let usage = {};
+  if (ML && ML.apiRequestLog) {
+    try {
+      const r = await ML.apiRequestLog({ limit: 1 });
+      usage = (r && r.stats && r.stats.bySkill) || {};
+    } catch (_) {}
+  }
+  for (const sk of skills) {
+    if (!sk || typeof sk.prompt !== 'string') continue;
+    const id = 'skill:' + (sk.name || 'skill');
+    const row = document.createElement('div');
+    row.className = 'dev-skill-item';
+    const name = document.createElement('code');
+    name.textContent = id;
+    const desc = document.createElement('span');
+    desc.textContent = sk.desc || '';
+    const vars = [];
+    if (/\{\{input\}\}/i.test(sk.prompt)) vars.push('input');
+    const vm = sk.prompt.match(/\{\{args\.([a-z0-9_\u4e00-\u9fa5]+)\}\}/gi) || [];
+    for (const v of vm) vars.push(v.slice(2, -2).replace(/^args\./, ''));
+    if (vars.length) {
+      const tag = document.createElement('span');
+      tag.className = 'dev-skill-vars';
+      tag.textContent = vars.slice(0, 3).map((v) => '{{' + v + '}}').join(' ');
+      desc.appendChild(tag);
+    }
+    const calls = document.createElement('span');
+    calls.className = 'dev-skill-calls';
+    calls.textContent = (usage[id] || 0) + (t('skillapi.calls') || ' 次调用');
+    const copy = document.createElement('button');
+    copy.className = 'dev-mini-btn';
+    copy.textContent = t('dev.copy') || '复制';
+    copy.addEventListener('click', async () => {
+      try { await devCopy(id); showToast(t('dev.toastCopied')); }
+      catch (e) { showToast(t('dev.copyFail')); }
+    });
+    row.appendChild(name); row.appendChild(desc); row.appendChild(calls); row.appendChild(copy);
+    box.appendChild(row);
+  }
+}
+
+// ===== Live request dashboard ===========================================
+function fmtTime(ts) {
+  try {
+    const d = new Date(ts);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
+  } catch (_) { return '-'; }
+}
+
+function renderReqTimeline(timeline) {
+  const box = document.getElementById('req-timeline');
+  if (!box || !Array.isArray(timeline)) return;
+  const max = Math.max(1, ...timeline.map((b) => b.count));
+  box.innerHTML = '';
+  for (const b of timeline) {
+    const bar = document.createElement('div');
+    bar.className = 'req-bar' + (b.fail ? ' req-bar-fail' : '');
+    bar.style.height = Math.max(3, Math.round((b.count / max) * 34)) + 'px';
+    bar.title = new Date(b.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+      + ' · ' + b.count + (b.fail ? ' · fail ' + b.fail : '');
+    box.appendChild(bar);
+  }
+}
+
+function showReqDetail(it) {
+  const box = document.getElementById('req-detail');
+  if (!box) return;
+  box.innerHTML = '';
+  box.classList.remove('hidden');
+  const title = document.createElement('div');
+  title.className = 'req-detail-title';
+  title.textContent = fmtTime(it.at) + ' · ' + it.client + ' · ' + (it.model || '-');
+  box.appendChild(title);
+  const rows = [
+    [t('req.route') || '实际路由', (it.route || 'default') + (it.attempt > 1 ? ' (retry ' + it.attempt + ')' : '')],
+    [t('req.tier') || '分层', (it.tier || '-') + (it.reason ? ' · ' + it.reason : '')],
+    [t('req.tokens') || 'Token', (it.promptTokens || 0) + ' / ' + (it.completionTokens || 0)
+      + (it.tokensEstimated ? ' (est ' + it.tokensEstimated + ')' : '')],
+    [t('req.latency') || '耗时', (it.ms || 0) + ' ms'],
+    [t('req.result') || '结果', (it.ok ? 'OK ' : 'FAIL ') + (it.status || '') + (it.error ? ' · ' + it.error : '')],
+  ];
+  for (const [k, v] of rows) {
+    const row = document.createElement('div');
+    row.className = 'req-detail-row';
+    const a = document.createElement('b'); a.textContent = k + ': ';
+    const b = document.createElement('span'); b.textContent = String(v);
+    row.appendChild(a); row.appendChild(b); box.appendChild(row);
+  }
+  if (it.prompt) {
+    const p = document.createElement('div');
+    p.className = 'req-detail-prompt';
+    p.textContent = it.prompt;
+    box.appendChild(p);
+  }
+}
+
+async function refreshRequestPanel() {
+  const statsBox = document.getElementById('req-stats');
+  const tbody = document.getElementById('req-tbody');
+  if (!statsBox || !tbody || !ML.apiRequestLog) return;
+  try {
+    const filters = { limit: 80 };
+    const q = (document.getElementById('req-q') || {}).value;
+    const client = (document.getElementById('req-client') || {}).value;
+    const result = (document.getElementById('req-result') || {}).value;
+    if (q) filters.q = q;
+    if (client) filters.client = client;
+    if (result === 'true') filters.ok = true;
+    if (result === 'false') filters.ok = false;
+    const r = await ML.apiRequestLog(filters);
+    if (!r || !r.ok) return;
+    const st = r.stats || {};
+    const cards = [
+      { k: 'req.total', v: st.total || 0, sub: '' },
+      { k: 'req.success', v: st.ok || 0, sub: (st.successRate || 0) + '%' },
+      { k: 'req.failed', v: st.fail || 0, sub: '' },
+      { k: 'req.tokensShort', v: (st.totalTokens || 0).toLocaleString(), sub: '' },
+      { k: 'req.avgLatency', v: (st.avgMs || 0) + ' ms', sub: '' },
+      { k: 'req.p95', v: (st.p95Ms || 0) + ' ms', sub: 'p50 ' + (st.p50Ms || 0) },
+    ];
+    statsBox.innerHTML = '';
+    for (const c of cards) {
+      const el = document.createElement('div');
+      el.className = 'req-stat' + (c.k === 'req.failed' && c.v ? ' req-stat-bad' : '');
+      const label = document.createElement('span');
+      label.setAttribute('data-i18n', c.k); label.textContent = t(c.k) || c.k;
+      const val = document.createElement('b'); val.textContent = String(c.v);
+      el.appendChild(val); el.appendChild(label);
+      if (c.sub) { const sub = document.createElement('small'); sub.textContent = c.sub; el.appendChild(sub); }
+      statsBox.appendChild(el);
+    }
+    renderReqTimeline(st.timeline);
+    const clientSel = document.getElementById('req-client');
+    if (clientSel && clientSel.options.length <= 1) {
+      for (const name of Object.keys(st.byClient || {}).sort()) {
+        const o = document.createElement('option'); o.value = name; o.textContent = name;
+        clientSel.appendChild(o);
+      }
+    }
+    const items = r.items || [];
+    tbody.innerHTML = '';
+    if (!items.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7; td.className = 'req-empty';
+      td.textContent = t('req.empty') || '暂无请求记录。用 Cherry Studio 或其它客户端调用一次 API 后，这里会实时显示。';
+      tr.appendChild(td); tbody.appendChild(tr);
+      return;
+    }
+    for (const it of items) {
+      const tr = document.createElement('tr');
+      tr.className = 'req-row';
+      tr.setAttribute('data-req-id', String(it.id));
+      const put = (text, cls) => {
+        const td = document.createElement('td');
+        td.textContent = text == null ? '-' : String(text);
+        if (cls) td.className = cls;
+        tr.appendChild(td);
+      };
+      put(fmtTime(it.at));
+      put(it.client);
+      put(it.model + (it.skill ? ' ⚡' : ''), 'req-mono');
+      put(it.route || 'default', 'req-mono');
+      put((it.promptTokens || 0) + ' / ' + (it.completionTokens || 0));
+      put((it.ms || 0) + ' ms');
+      const okText = it.ok ? (t('req.ok') || '成功 ' + it.status) : (t('req.fail') || '失败 ' + it.status);
+      put(okText, it.ok ? 'req-ok' : 'req-fail');
+      tr.addEventListener('click', () => showReqDetail(it));
+      tbody.appendChild(tr);
+    }
+    refreshRouteDiag();
+  } catch (e) { /* dashboard is best-effort */ }
+}
+
+let reqAutoTimer = null;
+function ensureReqAuto() {
+  const el = document.getElementById('req-auto');
+  const on = !!(el && el.checked);
+  if (reqAutoTimer) { clearInterval(reqAutoTimer); reqAutoTimer = null; }
+  if (on) reqAutoTimer = setInterval(() => {
+    if (document.body.dataset.view === 'developer') refreshRequestPanel();
+  }, 2500);
+}
+
 function initDeveloperView() {
   renderDevEndpoints();
   refreshDeveloperStatus();
   refreshDeveloperLogs();
+  refreshRoutePanel();
+  renderDevSkills();
+  refreshRequestPanel();
+  ensureReqAuto();
   if (devInitialized) return;
   devInitialized = true;
 
   const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.addEventListener('click', fn); };
   bind('dev-open-settings', () => { if (typeof openSettings === 'function') openSettings(); });
   bind('dev-refresh-logs', refreshDeveloperLogs);
+  bind('route-save', saveRoutePanel);
+  const routeEnabled = document.getElementById('route-enabled');
+  if (routeEnabled) routeEnabled.addEventListener('change', updateRoutePreview);
+  ['route-fast', 'route-strong', 'route-fallback'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', updateRoutePreview);
+  });
+  const th = document.getElementById('route-threshold');
+  if (th) th.addEventListener('input', () => {
+    const v = document.getElementById('route-threshold-val');
+    if (v) v.textContent = th.value;
+  });
+  bind('req-refresh', refreshRequestPanel);
+  bind('req-export', async () => {
+    try {
+      if (!ML.apiRequestExport) return;
+      const r = await ML.apiRequestExport();
+      if (r && r.ok) showToast(t('req.exported') || '已导出 CSV');
+      else if (r && r.error) showToast(r.error);
+    } catch (e) { showToast(e.message); }
+  });
+  for (const id of ['req-q', 'req-client', 'req-result']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', () => refreshRequestPanel());
+  }
+  bind('req-clear', async () => {
+    try { await ML.apiRequestLog({ action: 'clear' }); await refreshRequestPanel(); }
+    catch (e) { showToast(e.message); }
+  });
+  const reqAuto = document.getElementById('req-auto');
+  if (reqAuto) reqAuto.addEventListener('change', ensureReqAuto);
+  bind('skillapi-copy-base', async () => {
+    try {
+      const s = await ML.apiServerStatus();
+      if (!s || !s.localUrl) return;
+      const cfg = 'Base URL: ' + s.localUrl + '/v1\nAPI Key: ' + (s.token || '') + '\n'
+        + '在 Cherry Studio：设置 → 模型服务商 → 添加 OpenAI 兼容 → 填入上面两项，模型列表里选 skill:* 即可一键触发。';
+      await devCopy(cfg); showToast(t('dev.toastCopied'));
+    } catch (e) { showToast(t('dev.copyFail')); }
+  });
+  bind('skillapi-open-tools', () => {
+    const nav = document.querySelector('.nav-item[data-view="tools"]');
+    if (nav) nav.click();
+  });
   bind('dev-copy-token', async () => {
     const s = await ML.apiServerStatus().catch(() => null);
     if (s && s.token) { try { await devCopy(s.token); showToast(t('dev.toastCopied')); } catch (e) { showToast(t('dev.copyFail')); } }
@@ -2673,6 +3024,96 @@ const AI_TOOL_GROUPS = [
   ] },
 ];
 
+// ---- Office template library ----------------------------------------------
+// Each template has a chat prompt (ends where the user pastes material) and a
+// skill prompt with {{input}} so the same workflow can be triggered by API
+// clients such as Cherry Studio after one-click install.
+const OFFICE_TEMPLATES = [
+  { name: '会议纪要', desc: '记录 → 信息/议题/结论/待办表', icon: 'meeting', mode: 'meeting',
+    prompt: WORK_MODES.meeting + '\n\n请整理下面的会议记录：\n',
+    skillPrompt: WORK_MODES.meeting + '\n\n请整理下面的会议记录：\n{{input}}' },
+  { name: '写周报', desc: '工作记录 → 完成/数据/风险/计划', icon: 'weekly', mode: 'weekly',
+    prompt: WORK_MODES.weekly + '\n\n请把下面的工作记录整理成周报：\n',
+    skillPrompt: WORK_MODES.weekly + '\n\n请把下面的工作记录整理成周报：\n{{input}}' },
+  { name: '商务邮件', desc: '要点 → 主题/称呼/正文/落款', icon: 'email', mode: 'email',
+    prompt: WORK_MODES.email + '\n\n请按下面的意图写一封邮件：\n',
+    skillPrompt: WORK_MODES.email + '\n\n请按下面的意图写一封邮件：\n{{input}}' },
+  { name: '项目方案', desc: '目标 → 背景/路径/里程碑/风险', icon: 'doc', mode: 'general',
+    prompt: '你是项目方案顾问。只依据用户给的目标和约束写方案，不编造数据。固定四段：①【目标与范围】；②【实施路径】分阶段列动作；③【里程碑】用表格「阶段 | 产出 | 时间」，缺时间写"待定"；④【风险与对策】。只输出方案。\n\n请基于下面的目标写项目方案：\n',
+    skillPrompt: '你是项目方案顾问。只依据用户给的目标和约束写方案，不编造数据。固定四段：①【目标与范围】；②【实施路径】分阶段列动作；③【里程碑】用表格「阶段 | 产出 | 时间」，缺时间写"待定"；④【风险与对策】。只输出方案。\n\n请基于下面的目标写项目方案：\n{{input}}' },
+  { name: 'PPT 大纲', desc: '主题 → 逐页标题与要点', icon: 'data', mode: 'general',
+    prompt: '你是演示文稿策划。按 8-12 页输出大纲，每页给出「页码、标题、3 条以内要点、需要的图表类型」，只输出大纲，不写旁白。\n\n请为下面的主题生成 PPT 大纲：\n',
+    skillPrompt: '你是演示文稿策划。按 8-12 页输出大纲，每页给出「页码、标题、3 条以内要点、需要的图表类型」，只输出大纲，不写旁白。\n\n请为下面的主题生成 PPT 大纲：\n{{input}}' },
+  { name: '复盘总结', desc: '事件 → 事实/原因/经验/行动项', icon: 'research', mode: 'general',
+    prompt: '你是复盘教练。严格依据用户提供的经过，按四段输出：①【事实时间线】；②【关键判断点】；③【做得好的 / 待改进的】；④【下一步行动】表格「行动 | 负责人 | 时间」。不编造、不甩锅。\n\n请基于下面的经过做复盘：\n',
+    skillPrompt: '你是复盘教练。严格依据用户提供的经过，按四段输出：①【事实时间线】；②【关键判断点】；③【做得好的 / 待改进的】；④【下一步行动】表格「行动 | 负责人 | 时间」。不编造、不甩锅。\n\n请基于下面的经过做复盘：\n{{input}}' },
+];
+
+function renderOfficePack() {
+  const grid = document.getElementById('office-pack-grid');
+  if (!grid || grid.childElementCount) return;
+  for (const tpl of OFFICE_TEMPLATES) {
+    const card = document.createElement('div');
+    card.className = 'office-card';
+    card.setAttribute('data-office-name', tpl.name);
+    const icon = document.createElement('div');
+    icon.className = 'ai-tool-icon';
+    icon.innerHTML = '<svg viewBox="0 0 24 24">' + (AI_TOOL_ICONS[tpl.icon] || '') + '</svg>';
+    const name = document.createElement('div');
+    name.className = 'ai-tool-name'; name.textContent = tpl.name;
+    const desc = document.createElement('div');
+    desc.className = 'ai-tool-desc'; desc.textContent = tpl.desc;
+    const use = document.createElement('button');
+    use.className = 'secondary-btn small-btn'; use.textContent = t('office.use') || '直接用';
+    use.setAttribute('data-office-use', tpl.name);
+    const install = document.createElement('button');
+    install.className = 'primary-btn small-btn'; install.textContent = t('office.install') || '装为技能';
+    install.setAttribute('data-office-install', tpl.name);
+    card.appendChild(icon); card.appendChild(name); card.appendChild(desc);
+    const actions = document.createElement('div');
+    actions.className = 'office-card-actions';
+    actions.appendChild(use); actions.appendChild(install);
+    card.appendChild(actions);
+    grid.appendChild(card);
+  }
+}
+
+function bindOfficePack() {
+  const grid = document.getElementById('office-pack-grid');
+  if (grid && !grid.dataset.bound) {
+    grid.dataset.bound = '1';
+    grid.addEventListener('click', (e) => {
+      const use = e.target.closest('[data-office-use]');
+      const inst = e.target.closest('[data-office-install]');
+      if (!use && !inst) return;
+      const key = use ? use.getAttribute('data-office-use') : inst.getAttribute('data-office-install');
+      const tpl = OFFICE_TEMPLATES.find((x) => x.name === key);
+      if (!tpl) return;
+      if (use) {
+        goToChatWithPrompt(tpl.prompt, 0, tpl.mode);
+        return;
+      }
+      if (inst) {
+        const list = loadCustomSkills();
+        if (list.some((s) => String(s.name) === tpl.name)) {
+          showToast(t('office.installed') || '这个技能已经在「我的技能」里了');
+          return;
+        }
+        list.unshift({ name: tpl.name, desc: tpl.desc + '（办公模板）', prompt: tpl.skillPrompt, web: 0, at: Date.now(), source: 'office-template' });
+        if (saveCustomSkills(list)) {
+          renderCustomSkills();
+          showToast((t('office.installedOk') || '已装入我的技能') + ' · skill:' + tpl.name);
+        }
+      }
+    });
+  }
+  document.querySelectorAll('[data-office-export]').forEach((btn) => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => exportChat(btn.getAttribute('data-office-export')));
+  });
+}
+
 function renderAiToolbox() {
   const box = document.getElementById('ai-toolbox');
   if (!box || box.childElementCount) return;
@@ -3063,7 +3504,7 @@ function buildWorkContext(searchEnabled, userText, searchPrefetched, mouthDriven
   }
   if (wantsTool) {
     tools.push(
-      '你能调用工具。需要操作电脑时，在回答里只写工具标记（单独一行，最多2个），系统执行后把真实结果返回，再据此继续回答。没收到结果不要说已执行。',
+      '你能调用工具。需要操作电脑时，在回答里只写工具标记（单独一行，最多2个）。只读/打开类会自动执行并把结果返回；脚本、写入、移动复制、读文件/剪贴板、下载软件会显示成「执行」卡片，只有用户点击后才运行——没收到结果不要说已执行。',
       '动作：[[ACTION:key|参数]]。key：open_app, open_url, open_path, list_dir, read_file, write_file, move_file, copy_file, run_script, system_info, clipboard_write, download_software。',
       '用户目录：' + ((ML && ML.paths && ML.paths.home) || '') + '；桌面：' + ((ML && ML.paths && ML.paths.desktop) || '') + '；下载：' + ((ML && ML.paths && ML.paths.downloads) || '') + '。用户说桌面/下载时展开成这里的完整路径。',
       '移动/复制：[[ACTION:move_file|C:\\源\\文件 -> D:\\目标目录]]；copy_file 同格式但保留源文件。用户说移动文件时就用它，不要回答无法移动。用户只说名字、没给扩展名时直接写名字即可，程序会自动匹配 .lnk/.txt 等常见扩展名。',
@@ -4298,22 +4739,36 @@ function attachSearchSources(bubble, results) {
   bubble.parentElement.appendChild(box);
 }
 
-// Render an assistant bubble. Markers are normally stripped and executed by
-// the tool loop before we get here (with native confirm dialogs). If any
-// [[ACTION:]] markers survive (old history, or a path that skipped the tool
-// loop), show them as clickable cards so the user can still run them manually.
+// Render an assistant bubble. Sensitive markers ([[SCRIPT:]] and confirm-gated
+// [[ACTION:]] keys) are no longer auto-run by the tool loop: they survive here
+// as explicit "execute" cards. Safe markers were already consumed. Old history
+// with raw markers renders the same way, so nothing becomes invisible.
 function renderAssistantContent(bubble, raw) {
   // Keep the authoritative Markdown source on the bubble. After rich rendering
   // the DOM only holds visible text (tables lose their pipes, code fences,
   // links lose URLs) — copy and "save as note" must use the raw source.
   bubble.dataset.raw = String(raw || '');
-  const re = /\[\[ACTION:([a-z_]+)(?:\|([^\]]+))?\]\]/g;
+  const docRe = /\[\[DOC:([^\]\r\n]*)\]\]([\s\S]*?)\[\[\/DOC\]\]/g;
+  const docs = new Map();
+  let dm;
+  while ((dm = docRe.exec(raw || ''))) {
+    const p = dm[1].trim();
+    docs.set(p, dm[2]);
+    if (!docs.has('*')) docs.set('*', dm[2]);
+  }
+  if (docs.size === 1) docs.set('*', [...docs.values()][0]);
+  const actionRe = /\[\[ACTION:([a-z_]+)(?:\|([\s\S]*?))?\]\]/g;
+  const scriptRe = /\[\[SCRIPT:([\s\S]*?)\]\]/g;
   const actions = [];
   let match;
-  while ((match = re.exec(raw || ''))) {
+  while ((match = actionRe.exec(raw || ''))) {
     actions.push({ key: match[1], param: (match[2] || '').trim() });
   }
-  const clean = String(raw || '').replace(re, '').trim();
+  while ((match = scriptRe.exec(raw || ''))) {
+    actions.push({ key: 'run_script', param: match[1].trim() });
+  }
+  const clean = String(raw || '')
+    .replace(docRe, '').replace(actionRe, '').replace(scriptRe, '').trim();
   // Rich rendering: tables / headings / lists / code must be visible, not raw
   // pipe-and-mark strings. Markdown.render escapes all model text first.
   const pendingHint = actions.length
@@ -4359,6 +4814,7 @@ function renderAssistantContent(bubble, raw) {
     const detail = document.createElement('span');
     detail.className = 'chat-action-detail';
     detail.textContent = a.key === 'open_app' ? (APPS[a.param] || a.param) : a.param;
+    detail.title = a.param || '';
     info.appendChild(label);
     info.appendChild(detail);
     card.appendChild(info);
@@ -4371,7 +4827,9 @@ function renderAssistantContent(bubble, raw) {
       btn.textContent = '执行中…';
       try {
         const opts = {};
-        if (a.key === 'create_file') opts.content = clean;
+        if (a.key === 'create_file' || a.key === 'write_file') {
+          opts.content = docs.get(a.param) || docs.get('*') || '';
+        }
         const r = await ML.assistantAction(a.key, a.param, opts);
         if (r && r.ok) {
           btn.textContent = '已执行';
@@ -4401,6 +4859,12 @@ function renderAssistantContent(bubble, raw) {
 // never sets it, so the real engine / external backend path stays untouched.
 let modelTransportOverride = null;
 const MAX_TOOL_ROUNDS = 4;
+// These actions require a native confirm dialog. Never auto-run them from a
+// model marker — surface a clickable card and let the user start it instead.
+const MANUAL_TOOL_KEYS = new Set([
+  'run_script', 'write_file', 'create_file', 'move_file', 'copy_file',
+  'download_software', 'read_file', 'clipboard_read',
+]);
 const TOOL_LABELS = {
   open_app: '打开应用', open_url: '打开网页', open_path: '打开文件或文件夹',
   move_file: '移动文件', copy_file: '复制文件',
@@ -4411,6 +4875,12 @@ const TOOL_LABELS = {
 
 function parseToolCalls(raw) {
   const text = String(raw || '');
+  // Local copy: office-write-e2e.js extracts this function into a bare
+  // `new Function(...)` scope where module-level constants are invisible.
+  const manualKeys = new Set([
+    'run_script', 'write_file', 'create_file', 'move_file', 'copy_file',
+    'download_software', 'read_file', 'clipboard_read',
+  ]);
   // [[DOC:path]]...[[/DOC]] carries the actual file body for write_file.
   // Extract it first so the content never leaks into the visible answer.
   const docRe = /\[\[DOC:([^\]\r\n]*)\]\]([\s\S]*?)\[\[\/DOC\]\]/g;
@@ -4425,10 +4895,11 @@ function parseToolCalls(raw) {
 
   // Scan for tool markers ONLY outside DOC bodies. A model writing a document
   // that *documents* tool syntax (e.g. "[[SEARCH:...]]") must not trigger a
-  // real search, nor push the real write_file past the 2-call limit.
+  // real search, nor push a real tool call past the 2-call limit.
   const scanText = text.replace(docRe, '');
   const re = /\[\[(SEARCH|ACTION|SCRIPT):([\s\S]*?)\]\]/g;
   const calls = [];
+  const manualMarkers = [];
   let m;
   while ((m = re.exec(scanText))) {
     const kind = m[1].toLowerCase();
@@ -4439,20 +4910,37 @@ function parseToolCalls(raw) {
       const i = body.indexOf('|');
       const key = (i < 0 ? body : body.slice(0, i)).trim();
       const param = (i < 0 ? '' : body.slice(i + 1)).trim();
-      if (key) {
-        const call = { kind, key, param };
-        if (key === 'write_file' || key === 'create_file') {
-          call.content = docs.get(param) || docs.get('*') || '';
-        }
-        calls.push(call);
+      if (!key) continue;
+      const call = { kind, key, param };
+      if (key === 'write_file' || key === 'create_file') {
+        call.content = docs.get(param) || docs.get('*') || '';
       }
+      if (manualKeys.has(key)) {
+        // Sensitive actions never auto-run. Keep the marker (and any DOC body)
+        // so renderAssistantContent can show an explicit "execute" card.
+        call.manual = true;
+        if ((key === 'write_file' || key === 'create_file') && docs.has(param)) {
+          manualMarkers.push('[[DOC:' + param + ']]' + docs.get(param) + '[[/DOC]]');
+        }
+        manualMarkers.push(m[0]);
+      }
+      calls.push(call);
     } else if (kind === 'script' && body) {
-      calls.push({ kind, script: body });
+      calls.push({ kind, script: body, manual: true });
+      manualMarkers.push('[[ACTION:run_script|' + body + ']]');
     }
   }
-  // Strip both tool markers and DOC blocks from what the user sees.
-  const clean = text.replace(docRe, '').replace(re, '').trim();
-  return { calls: calls.slice(0, 2), clean };
+  // Auto markers and DOC blocks disappear from the answer; deferred ones
+  // survive as cards. No native dialog can appear until the user clicks one.
+  const stripped = text.replace(docRe, '').replace(re, '').trim();
+  const clean = manualMarkers.length
+    ? stripped + (stripped ? '\n\n' : '') + manualMarkers.join('\n')
+    : stripped;
+  // The 2-call budget applies to auto-executed tools only; deferred cards
+  // must survive regardless of how many safe tools the model also emitted.
+  const autoCalls = calls.filter((c) => !c.manual).slice(0, 2);
+  const manualCalls = calls.filter((c) => c.manual);
+  return { calls: autoCalls.concat(manualCalls), clean };
 }
 
 // ---- Work panel: execution timeline + artifacts (Cherry-style workspace) ----
@@ -4627,6 +5115,11 @@ async function executeToolCall(call, searchEnabled) {
   }
   try {
     const key = call.kind === 'script' ? 'run_script' : call.key;
+    // Defense in depth: even if a call reaches here, confirm-gated actions
+    // never auto-run. The chat card is the only way to start them.
+    if (MANUAL_TOOL_KEYS.has(key)) {
+      return { ok: true, result: '已生成操作，点下方「执行」后才会运行', history: '' };
+    }
     const param = call.kind === 'script' ? '' : call.param;
     const opts = call.kind === 'script'
       ? { script: call.script }
@@ -4964,6 +5457,10 @@ async function sendChatMessage() {
         const toolMessages = [{ role: 'assistant', content: raw }];
         for (const call of parsed.calls) {
           const d = describeTool(call);
+          if (call.manual) {
+            appendToolLog(wrap, '⏸', d.label, d.detail, '等待手动确认 · 点回答下方的「执行」才会运行');
+            continue;
+          }
           const resNode = appendToolLog(wrap, d.icon, d.label, d.detail, '执行中…');
           // If we already prefetched web context for this turn, don't hit Bing
           // a second time just because the model echoed a [[SEARCH]] marker.
@@ -5465,8 +5962,16 @@ function loadCustomSkills() {
 }
 
 function saveCustomSkills(list) {
-  try { localStorage.setItem(SKILLS_KEY, JSON.stringify(list)); return true; }
-  catch (_) { return false; }
+  try { localStorage.setItem(SKILLS_KEY, JSON.stringify(list)); } catch (_) { return false; }
+  // Mirror to the main process so the API server exposes skill:* models.
+  try {
+    if (ML && ML.skillsSync) {
+      ML.skillsSync(list.map((s) => ({ name: s.name, desc: s.desc, prompt: s.prompt }))).catch(() => {});
+    }
+  } catch (_) {}
+  // Keep the developer-page skill API list fresh if it is open.
+  if (typeof renderDevSkills === 'function') renderDevSkills();
+  return true;
 }
 
 function renderCustomSkills() {
@@ -5484,8 +5989,9 @@ function renderCustomSkills() {
     btn.setAttribute('data-chat-web', String(sk.web ? 1 : 0));
     btn.setAttribute('data-mode', 'general');
     const badge = document.createElement('span');
-    badge.className = 'skill-badge';
-    badge.textContent = t('skill.builtin');
+    badge.className = 'skill-badge' + (sk.source ? ' skill-badge-imported' : '');
+    badge.textContent = sk.source ? t('skill.importedBadge') : t('skill.builtin');
+    if (sk.source) badge.title = sk.source;
     const icon = document.createElement('span');
     icon.className = 'ai-tool-icon';
     icon.innerHTML = '<svg viewBox="0 0 24 24">' + SKILL_ICON + '</svg>';
@@ -5517,6 +6023,10 @@ function bindCustomSkills() {
   const cancelBtn = document.getElementById('skill-cancel');
   const saveBtn = document.getElementById('skill-save');
   const grid = document.getElementById('skill-grid');
+  const importBtn = document.getElementById('skill-import-btn');
+  const exportBtn = document.getElementById('skill-export-btn');
+  if (importBtn) importBtn.addEventListener('click', importSkillPack);
+  if (exportBtn) exportBtn.addEventListener('click', exportSkillPack);
   if (addBtn && form) addBtn.addEventListener('click', () => {
     form.classList.toggle('hidden');
     if (!form.classList.contains('hidden')) {
@@ -5561,11 +6071,70 @@ function bindCustomSkills() {
   }
 }
 
+// ---- Skill packages: import / export -------------------------------------
+function skillNameKey(skill) {
+  return String((skill && skill.name) || '').trim().toLowerCase();
+}
+
+function cleanImportedSkill(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.prompt !== 'string' || !raw.prompt.trim()) return null;
+  const name = String(raw.name || '').trim().slice(0, 40) || 'Imported skill';
+  return {
+    name,
+    desc: String(raw.desc || '').trim().slice(0, 120),
+    prompt: raw.prompt.trim().slice(0, 20000),
+    web: raw.web === true,
+    source: String(raw.source || '').slice(0, 160),
+    at: Date.now(),
+  };
+}
+
+async function importSkillPack() {
+  if (!ML || !ML.skillImport) { showToast(t('skill.importFail') + ': unsupported app build'); return; }
+  let res;
+  try { res = await ML.skillImport(); }
+  catch (e) { showToast(t('skill.importFail') + ': ' + (e.message || e)); return; }
+  if (!res || res.canceled) return;
+  if (!res.ok) { showToast(t('skill.importFail') + ': ' + (res.error || 'unknown error')); return; }
+  const incoming = (res.skills || []).map(cleanImportedSkill).filter(Boolean);
+  if (!incoming.length) { showToast(t('skill.importFail') + ': no valid skills'); return; }
+  const list = loadCustomSkills();
+  let added = 0; let updated = 0; let unchanged = 0;
+  incoming.forEach((item) => {
+    const idx = list.findIndex((old) => skillNameKey(old) === skillNameKey(item));
+    if (idx < 0) { list.unshift(item); added++; return; }
+    const old = list[idx];
+    if (old.prompt === item.prompt && (old.desc || '') === item.desc && !!old.web === item.web) { unchanged++; return; }
+    list[idx] = Object.assign({}, old, item, { at: Date.now() });
+    updated++;
+  });
+  if (!saveCustomSkills(list)) { showToast(t('skill.save') + ': storage error'); return; }
+  renderCustomSkills();
+  const msg = added || updated || unchanged
+    ? t('skill.imported').replace('{n}', String(added)).replace('{u}', String(updated)).replace('{s}', String(unchanged))
+    : t('skill.importFail');
+  showToast(msg);
+}
+
+async function exportSkillPack() {
+  if (!ML || !ML.skillExport) { showToast(t('skill.exportFail') + ': unsupported app build'); return; }
+  const skills = loadCustomSkills();
+  if (!skills.length) { showToast(t('skill.exportEmpty')); return; }
+  let res;
+  try { res = await ML.skillExport(skills); }
+  catch (e) { showToast(t('skill.exportFail') + ': ' + (e.message || e)); return; }
+  if (!res || res.canceled) return;
+  if (!res.ok) { showToast(t('skill.exportFail') + ': ' + (res.error || 'unknown error')); return; }
+  showToast(t('skill.exported').replace('{n}', String(res.count || skills.length)));
+}
+
 async function initToolsView() {
   if (!toolsInited) {
     toolsInited = true;
     renderAiToolbox(); // cards must exist before bindToolsEvents wires .tool-example
     bindToolsEvents();
+    renderOfficePack();
+    bindOfficePack();
     renderCustomSkills();
     bindCustomSkills();
   }
