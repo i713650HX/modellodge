@@ -525,6 +525,79 @@
             <p class="dev-note" data-i18n="dev.endpointsNote">所有请求都需要在请求头带上 Authorization: Bearer &lt;访问令牌&gt;。模型参数填 local 即可。</p>
           </section>
 
+          <!-- Smart model routing -->
+          <section class="dev-card dev-route-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="route.title">智能模型路由</h2>
+              <label class="dev-switch"><input id="route-enabled" type="checkbox" /><span class="dev-switch-track"></span></label>
+            </div>
+            <p class="dev-card-desc" data-i18n="route.desc">API 调用方只填这一个地址：简单问题自动走小模型，复杂任务自动走大模型，无需手动切换。</p>
+            <div class="dev-route-grid">
+              <label class="dev-field"><span data-i18n="route.fast">小模型（简单任务）</span><select id="route-fast"></select></label>
+              <label class="dev-field"><span data-i18n="route.strong">大模型（复杂任务）</span><select id="route-strong"></select></label>
+              <label class="dev-field"><span data-i18n="route.threshold">复杂度阈值</span>
+                <div class="dev-range-row"><input id="route-threshold" type="range" min="1" max="8" step="1" value="3" /><b id="route-threshold-val">3</b></div>
+              </label>
+              <label class="dev-field"><span data-i18n="route.fallback">备用目标（主目标不可用时）</span><select id="route-fallback"></select></label>
+            </div>
+            <div id="route-diag" class="dev-route-diag"></div>
+            <div class="dev-route-foot">
+              <span id="route-preview" class="dev-route-preview"></span>
+              <button id="route-save" class="primary-btn small-btn" data-i18n="route.save">保存路由</button>
+            </div>
+            <p class="dev-note" data-i18n="route.note">需要在设置里先添加 OpenAI 兼容服务商，才能把它选作路由目标。未添加时默认使用本机已加载模型。</p>
+          </section>
+
+          <!-- Skill API workflow -->
+          <section class="dev-card dev-skillapi-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="skillapi.title">技能即工作流</h2>
+              <span class="dev-hint-tag" data-i18n="skillapi.tag">Cherry 一键触发</span>
+            </div>
+            <p class="dev-card-desc" data-i18n="skillapi.desc">「我的技能」里存的每个提示词，都会作为一个模型出现在下面。在 Cherry Studio 等客户端里刷新模型列表，选中它即可一键触发，无需复制提示词。</p>
+            <p class="dev-note" data-i18n="skillapi.vars">提示词支持变量：{{input}} 用户内容、{{args.名称}} 调用方参数、{{skill:技能名}} 嵌套调用其它技能。也可 POST /v1/skills/invoke 直接调用。</p>
+            <div id="dev-skill-list" class="dev-skill-list"></div>
+            <div class="dev-actions">
+              <button id="skillapi-copy-base" class="secondary-btn" data-i18n="skillapi.copyBase">复制 Cherry 配置</button>
+              <button id="skillapi-open-tools" class="secondary-btn" data-i18n="skillapi.manage">管理我的技能</button>
+            </div>
+          </section>
+
+          <!-- Live request dashboard -->
+          <section class="dev-card dev-req-card">
+            <div class="dev-card-head">
+              <h2 data-i18n="req.title">API 请求面板</h2>
+              <div class="dev-req-actions">
+                <label class="dev-auto-row"><input id="req-auto" type="checkbox" checked /><span data-i18n="req.auto">自动刷新</span></label>
+                <button id="req-refresh" class="dev-mini-btn" data-i18n="dev.refresh">刷新</button>
+                <button id="req-clear" class="dev-mini-btn" data-i18n="req.clear">清空</button>
+              </div>
+            </div>
+            <div class="req-filter-row">
+              <input id="req-q" type="text" data-i18n-ph="req.searchPh" placeholder="搜索模型 / 路由 / 提示词…" />
+              <select id="req-client" data-i18n-title="req.allClients"><option value="" data-i18n="req.allClients">全部调用方</option></select>
+              <select id="req-result"><option value="" data-i18n="req.allResults">全部结果</option><option value="true" data-i18n="req.okOnly">仅成功</option><option value="false" data-i18n="req.failOnly">仅失败</option></select>
+              <button id="req-export" class="dev-mini-btn" data-i18n="req.export">导出 CSV</button>
+            </div>
+            <div id="req-timeline" class="req-timeline"></div>
+            <div id="req-stats" class="req-stats"></div>
+            <div class="req-table-wrap">
+              <table class="req-table">
+                <thead><tr>
+                  <th data-i18n="req.time">时间</th>
+                  <th data-i18n="req.client">调用方</th>
+                  <th data-i18n="req.model">请求模型</th>
+                  <th data-i18n="req.route">实际路由</th>
+                  <th data-i18n="req.tokens">Token</th>
+                  <th data-i18n="req.latency">耗时</th>
+                  <th data-i18n="req.result">结果</th>
+                </tr></thead>
+                <tbody id="req-tbody"></tbody>
+              </table>
+            </div>
+            <div id="req-detail" class="req-detail hidden"></div>
+          </section>
+
           <!-- Developer logs -->
           <section class="dev-card">
             <div class="dev-card-head">
@@ -555,8 +628,13 @@
                 <h2 data-i18n="skill.title">我的技能</h2>
                 <p data-i18n="skill.desc">把你常用的提示词做成一键按钮，点一下就带着它进对话</p>
               </div>
-              <button id="skill-add-btn" class="primary-btn small-btn" data-i18n="skill.add">新增技能</button>
+              <div class="skill-head-actions">
+                <button id="skill-import-btn" class="secondary-btn small-btn" data-i18n="skill.import">导入技能包</button>
+                <button id="skill-export-btn" class="secondary-btn small-btn" data-i18n="skill.export">导出技能包</button>
+                <button id="skill-add-btn" class="primary-btn small-btn" data-i18n="skill.add">新增技能</button>
+              </div>
             </div>
+            <p id="skill-import-hint" class="skill-import-hint" data-i18n="skill.importHint">支持 .json / SKILL.md / .zip；同名技能会更新，不会重复添加。</p>
             <div id="skill-form" class="skill-form hidden">
               <div class="skill-form-row">
                 <label><span data-i18n="skill.name">名称</span><input id="skill-name" type="text" maxlength="24" data-i18n-ph="skill.namePh" placeholder="例如：合同条款审查" /></label>
@@ -573,6 +651,25 @@
             </div>
             <div id="skill-grid" class="ai-tool-grid skill-grid"></div>
             <div id="skill-empty" class="skill-empty" data-i18n="skill.empty">还没有自定义技能。点「新增技能」把你常用的提示词存成一键按钮。</div>
+          </section>
+
+          <!-- Office template library: one click to use or install as API skill -->
+          <section class="tool-card office-pack-card" id="office-pack">
+            <div class="tool-card-head">
+              <div>
+                <h2 data-i18n="office.title">办公模板库</h2>
+                <p data-i18n="office.desc">一键开干，或装成技能让 Cherry 等客户端也能直接调用</p>
+              </div>
+              <span class="tools-local-badge" data-i18n="office.local">内容只在本机处理</span>
+            </div>
+            <div id="office-pack-grid" class="ai-tool-grid office-grid"></div>
+            <div class="office-export-row">
+              <span data-i18n="office.exportHint">把当前会话导出成：</span>
+              <button class="secondary-btn small-btn" data-office-export="docx" data-i18n="office.word">Word</button>
+              <button class="secondary-btn small-btn" data-office-export="xlsx" data-i18n="office.excel">Excel</button>
+              <button class="secondary-btn small-btn" data-office-export="pdf" data-i18n="office.pdf">PDF</button>
+              <button class="secondary-btn small-btn" data-office-export="md" data-i18n="office.md">Markdown</button>
+            </div>
           </section>
 
           <!-- AI tools: each card jumps into chat with the right mode + prompt -->
