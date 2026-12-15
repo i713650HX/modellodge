@@ -113,6 +113,9 @@ contextBridge.exposeInMainWorld('api', {
   readContextFiles: (paths) => ipcRenderer.invoke('read-context-files', paths),
   loadChatSessions: () => ipcRenderer.invoke('load-chat-sessions'),
   saveChatSessions: (payload) => ipcRenderer.invoke('save-chat-sessions', payload),
+  // Global memory (stable facts injected into every chat)
+  memoryLoad: () => ipcRenderer.invoke('memory-load'),
+  memorySave: (payload) => ipcRenderer.invoke('memory-save', payload),
   // Synchronous, best-effort flush on window unload (debounced writes die with
   // the page when the user closes within 600-700ms).
   flushState: (payload) => ipcRenderer.sendSync('flush-state', payload),
@@ -187,6 +190,22 @@ contextBridge.exposeInMainWorld('api', {
   onCrashFound: (callback) => listen('crash-found', callback),
   onCrashDraftOpened: (callback) => listen('crash-draft-opened', callback),
 
+  // Scheduled tasks (main process owns the timer and the persistent stores)
+  schedulerList: () => ipcRenderer.invoke('scheduler-list'),
+  schedulerCreate: (task) => ipcRenderer.invoke('scheduler-create', task),
+  schedulerSave: (task) => ipcRenderer.invoke('scheduler-save', task),
+  schedulerDelete: (id) => ipcRenderer.invoke('scheduler-delete', id),
+  schedulerSetEnabled: (id, enabled) => ipcRenderer.invoke('scheduler-set-enabled', id, enabled),
+  schedulerRunNow: (id) => ipcRenderer.invoke('scheduler-run-now', id),
+  schedulerHistory: (filter) => ipcRenderer.invoke('scheduler-history', filter || {}),
+  schedulerClearHistory: () => ipcRenderer.invoke('scheduler-clear-history'),
+  schedulerSettings: (patch) => ipcRenderer.invoke('scheduler-settings', patch || {}),
+  schedulerTemplate: (templateId) => ipcRenderer.invoke('scheduler-template', templateId),
+  onSchedulerReady: (callback) => listen('scheduler-ready', callback),
+  onSchedulerTaskUpdated: (callback) => listen('scheduler-task-updated', callback),
+  onSchedulerRunEvent: (callback) => listen('scheduler-run-event', callback),
+  onSchedulerOpenHistory: (callback) => listen('scheduler-open-history', callback),
+
   // In-app feedback window: local preview + user-consented Issue draft
   feedbackPreview: (payload) => ipcRenderer.invoke('feedback-preview', payload),
   feedbackOpenIssue: (payload) => ipcRenderer.invoke('feedback-open-issue', payload),
@@ -194,7 +213,7 @@ contextBridge.exposeInMainWorld('api', {
   // menu events from main process — use the same dedup wrapper as other
   // listeners so a re-init can't stack callbacks (double dialogs, etc.).
   onMenu: (callback) => {
-    const events = ['menu-add-folder', 'menu-download', 'menu-refresh', 'menu-export', 'menu-settings', 'menu-about', 'menu-licenses', 'menu-guide'];
+    const events = ['menu-add-folder', 'menu-download', 'menu-refresh', 'menu-export', 'menu-settings', 'menu-scheduler', 'menu-about', 'menu-licenses', 'menu-guide'];
     events.forEach((evt) => listen(evt, () => callback(evt)));
   },
 });
