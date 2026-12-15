@@ -807,7 +807,13 @@ document.querySelectorAll('.nav-item').forEach((item) => {
     if (notesView) notesView.classList.add('hidden');
     const developerView = document.getElementById('developer-view');
     if (developerView) developerView.classList.add('hidden');
-    if (state.view === 'developer') {
+    const memoryView = document.getElementById('memory-view');
+    if (memoryView) memoryView.classList.add('hidden');
+    const schedulerView = document.getElementById('scheduler-view');
+    if (schedulerView) schedulerView.classList.add('hidden');
+    if (state.view === 'memory') {
+      if (memoryView) { memoryView.classList.remove('hidden'); initMemoryView(); }
+    } else if (state.view === 'developer') {
       if (developerView) {
         developerView.classList.remove('hidden');
         initDeveloperView();
@@ -826,6 +832,14 @@ document.querySelectorAll('.nav-item').forEach((item) => {
       if (notesView) {
         notesView.classList.remove('hidden');
         initNotesView();
+      }
+    } else if (state.view === 'scheduler') {
+      if (schedulerView) {
+        schedulerView.classList.remove('hidden');
+        // Renderer-side panel lives in scheduler.js; degrade safely if it is missing.
+        if (typeof window.initSchedulerView === 'function') {
+          try { window.initSchedulerView(); } catch (_) {}
+        }
       }
     } else {
       el.libraryView.classList.remove('hidden');
@@ -994,6 +1008,9 @@ async function openSettings() {
     el.settingsConflict.value = settings.conflict || 'skip';
     el.settingsConcurrent.value = String(settings.concurrent || 2);
     if (el.settingsThreads) el.settingsThreads.value = String(settings.downloadThreads || 8);
+    const autoWebEl = document.getElementById('settings-auto-web');
+    if (autoWebEl) autoWebEl.checked = settings.autoWebForFacts !== false;
+    chatState.autoWebForFacts = settings.autoWebForFacts !== false;
     maxConcurrent = settings.concurrent || 2;
     const theme = settings.theme || 'light';
     document.getElementById('settings-theme').value = theme;
@@ -1094,9 +1111,19 @@ if (document.getElementById('api-copy')) {
     try {
       const s = await ML.apiServerStatus();
       const url = (s.lanUrls && s.lanUrls[0]) || s.localUrl;
-      const text = '地址: ' + url + '/v1\n令牌: ' + s.token;
+      // Universal OpenAI-compatible config: works in Cherry Studio / Continue /
+      // Cursor / curl — they all want the same three fields.
+      const base = String(url || 'http://127.0.0.1:1234').replace(/\/+$/, '');
+      const text = [
+        'Base URL: ' + base + '/v1',
+        'API Key: ' + s.token,
+        'Model: (任意名称，或 skill:<技能名> 触发技能)',
+        '',
+        '# Cherry Studio / Continue / Cursor 里新建 OpenAI 兼容供应商，粘贴上面三项即可。',
+        '# curl 测试：curl ' + base + '/v1/chat/completions -H "Authorization: Bearer ' + s.token + '" -H "Content-Type: application/json" -d \'{"model":"local","messages":[{"role":"user","content":"你好"}]}\'',
+      ].join('\n');
       if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
-      showToast('地址和令牌已复制');
+      showToast('通用 API 配置已复制（含 curl 示例）');
     } catch (e) { showToast('复制失败: ' + e.message); }
   });
 }
@@ -1980,6 +2007,11 @@ document.getElementById('settings-save-network').addEventListener('click', async
   };
   settings.concurrent = clamp(el.settingsConcurrent.value, 1, 8, 2);
   settings.downloadThreads = clamp(el.settingsThreads ? el.settingsThreads.value : 8, 1, 16, 8);
+  const autoWebEl = document.getElementById('settings-auto-web');
+  if (autoWebEl) {
+    settings.autoWebForFacts = autoWebEl.checked;
+    chatState.autoWebForFacts = autoWebEl.checked;
+  }
   el.settingsConcurrent.value = String(settings.concurrent);
   if (el.settingsThreads) el.settingsThreads.value = String(settings.downloadThreads);
   maxConcurrent = settings.concurrent;
@@ -2857,6 +2889,7 @@ let downloadsRestored = false;
       // Concurrent-download limit was only restored inside openSettings(), so
       // it silently reset to 2 on every launch until settings was opened once.
       maxConcurrent = bootSettings.concurrent || 2;
+      chatState.autoWebForFacts = bootSettings.autoWebForFacts !== false;
       if (bootSettings.cols) state.cols = bootSettings.cols;
       for (const [id, key] of [['col-arch', 'arch'], ['col-quant', 'quant'],
         ['col-ctx', 'ctx'], ['col-params', 'params']]) {
@@ -2964,7 +2997,16 @@ const chatState = {
   contextFiles: [],   // [{ name, path, content, truncated }] — injected each turn
   mode: 'general',
   saveTimer: null,
+  memory: null,       // global memory { facts, budget, enabled }
 };
+
+// Load global memory as soon as chatState exists (own IIFE, after the const —
+// doing this inside the boot IIFE above hit a TDZ on chatState). Async so the
+// first chat already carries the facts; failures just leave memory empty.
+(async () => {
+  try { if (ML.memoryLoad) chatState.memory = await ML.memoryLoad(); } catch (_) {}
+  if (!chatState.memory) chatState.memory = { facts: [], budget: 800, enabled: true };
+})();
 
 // Short, concrete system prompts. Small local models follow short instructions
 // far better than long ones — these are deliberately terse.
@@ -3175,6 +3217,190 @@ function currentSession() {
   return chatState.sessions.find((s) => s.id === chatState.activeSessionId) || null;
 }
 
+// ================= Global memory UI =================
+function memoryPersist() {
+  if (!ML.memorySave) return;
+  ML.memorySave(chatState.memory).catch(() => {});
+}
+
+function memoryFiltered() {
+  const q = (document.getElementById('memory-search')?.value || '').trim().toLowerCase();
+  const facts = (chatState.memory && chatState.memory.facts) || [];
+  if (!q) return facts;
+  return facts.filter((f) => f.text.toLowerCase().includes(q) || (f.tag || '').toLowerCase().includes(q));
+}
+
+function renderMemoryList() {
+  const box = document.getElementById('memory-list');
+  if (!box) return;
+  const facts = memoryFiltered();
+  box.innerHTML = '';
+  if (!facts.length) {
+    const empty = document.createElement('div');
+    empty.className = 'memory-empty';
+    empty.textContent = (document.getElementById('memory-search')?.value || '')
+      ? '没有匹配的记忆' : '还没有记忆。点「添加记忆」写下第一条——比如你的名字、工作方向或长期规矩。';
+    box.appendChild(empty);
+    return;
+  }
+  const sorted = facts.slice().sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  for (const f of sorted) {
+    const card = document.createElement('div');
+    card.className = 'memory-item' + (f.enabled ? '' : ' memory-off');
+    const head = document.createElement('div');
+    head.className = 'memory-item-head';
+    const tag = document.createElement('span');
+    tag.className = 'memory-tag' + (f.pinned ? ' memory-tag-pin' : '');
+    tag.textContent = f.pinned ? '★ ' + (f.tag || '置顶') : (f.tag || '记忆');
+    head.appendChild(tag);
+    const meta = document.createElement('span');
+    meta.className = 'memory-meta';
+    meta.textContent = '引用 ' + (f.hits || 0);
+    head.appendChild(meta);
+    const acts = document.createElement('div');
+    acts.className = 'memory-item-acts';
+    const mk = (label, title, fn) => {
+      const b = document.createElement('button');
+      b.className = 'memory-act';
+      b.textContent = label;
+      b.title = title;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    acts.appendChild(mk(f.pinned ? '☆' : '★', f.pinned ? '取消置顶' : '置顶（始终注入）', () => {
+      const M = window.MemoryStore;
+      if (!M) { showToast('记忆模块未加载，请重启软件'); return; }
+      chatState.memory = M.updateFact(chatState.memory, f.id, { pinned: !f.pinned }).memory;
+      memoryPersist(); renderMemoryList();
+    }));
+    acts.appendChild(mk(f.enabled ? '◉' : '○', f.enabled ? '暂停此条' : '启用此条', () => {
+      const M = window.MemoryStore;
+      if (!M) { showToast('记忆模块未加载，请重启软件'); return; }
+      chatState.memory = M.updateFact(chatState.memory, f.id, { enabled: !f.enabled }).memory;
+      memoryPersist(); renderMemoryList();
+    }));
+    acts.appendChild(mk('✎', '编辑', () => openMemoryEditor(f)));
+    acts.appendChild(mk('×', '删除', () => {
+      const M = window.MemoryStore;
+      if (!M) return;
+      chatState.memory = M.deleteFact(chatState.memory, f.id).memory;
+      memoryPersist(); renderMemoryList();
+    }));
+    head.appendChild(acts);
+    card.appendChild(head);
+    const body = document.createElement('div');
+    body.className = 'memory-item-text';
+    body.textContent = f.text;
+    card.appendChild(body);
+    box.appendChild(card);
+  }
+}
+
+function openMemoryEditor(existing) {
+  const isEdit = !!existing;
+  const text = window.prompt(isEdit ? '编辑这条记忆：' : '写下一条要长期记住的事实：', existing ? existing.text : '');
+  if (text === null) return;
+  if (!text.trim()) { showToast('内容不能为空'); return; }
+  const tag = window.prompt('分类标签（可选，如 身份 / 偏好 / 规矩 / 项目）：', existing ? (existing.tag || '') : '') || '';
+  const M = window.MemoryStore;
+  if (!M) { showToast('记忆模块未加载，请重启软件'); return; }
+  if (isEdit) {
+    const r = M.updateFact(chatState.memory, existing.id, { text: text.trim(), tag: tag.trim() });
+    if (r.ok) chatState.memory = r.memory;
+  } else {
+    const r = M.addFact(chatState.memory, text.trim(), { tag: tag.trim() });
+    if (r.ok) chatState.memory = r.memory;
+    else { showToast(r.error === 'limit' ? '记忆条数已达上限（200）' : '添加失败'); return; }
+  }
+  memoryPersist();
+  renderMemoryList();
+  showToast(isEdit ? '已更新' : '已记住');
+}
+
+function initMemoryView() {
+  if (!chatState.memory) chatState.memory = { facts: [], budget: 800, enabled: true };
+  const enabled = document.getElementById('memory-enabled');
+  const budget = document.getElementById('memory-budget');
+  const count = document.getElementById('memory-count');
+  if (enabled) enabled.checked = chatState.memory.enabled !== false;
+  if (budget) budget.value = String(chatState.memory.budget || 800);
+  if (count) count.textContent = (chatState.memory.facts || []).length + ' 条';
+  renderMemoryList();
+}
+
+(function bindMemoryUI() {
+  const add = document.getElementById('memory-add');
+  if (add) add.addEventListener('click', () => openMemoryEditor(null));
+  const search = document.getElementById('memory-search');
+  if (search) search.addEventListener('input', renderMemoryList);
+  const enabled = document.getElementById('memory-enabled');
+  if (enabled) enabled.addEventListener('change', () => {
+    chatState.memory.enabled = enabled.checked; memoryPersist();
+  });
+  const budget = document.getElementById('memory-budget');
+  if (budget) budget.addEventListener('change', () => {
+    const v = Math.max(100, Math.min(4000, parseInt(budget.value, 10) || 800));
+    budget.value = String(v); chatState.memory.budget = v; memoryPersist();
+  });
+  const exp = document.getElementById('memory-export');
+  if (exp) exp.addEventListener('click', async () => {
+    const M = window.MemoryStore;
+    if (!M) return;
+    const data = M.exportMemory(chatState.memory);
+    try {
+      const blob = new Blob([data], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'modellodge-memory.json'; a.click();
+      URL.revokeObjectURL(url);
+      showToast('已导出');
+    } catch (_) { showToast('导出失败'); }
+  });
+  const imp = document.getElementById('memory-import');
+  if (imp) imp.addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = '.json,application/json';
+    input.addEventListener('change', async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const M = window.MemoryStore;
+        const r = M.importMemory(text);
+        if (!r.ok) { showToast('导入失败：' + r.error); return; }
+        // Merge into existing rather than replace.
+        let cur = chatState.memory;
+        for (const f of r.memory.facts) {
+          const added = M.addFact(cur, f.text, { tag: f.tag, pinned: f.pinned });
+          if (added.ok) cur = added.memory;
+        }
+        chatState.memory = cur;
+        memoryPersist(); initMemoryView();
+        showToast('已导入 ' + r.count + ' 条');
+      } catch (_) { showToast('导入失败'); }
+    });
+    input.click();
+  });
+})();
+
+// Add a quick "记住" button to assistant messages: lets the user promote any
+// answer fragment into a stable fact without leaving the chat.
+function rememberFromBubble(bubble) {
+  const text = (bubble && (bubble.dataset.raw || bubble.textContent) || '').trim();
+  if (!text) return;
+  const M = window.MemoryStore;
+  if (!M) return;
+  const suggested = text.length > 120 ? text.slice(0, 120) : text;
+  const fact = window.prompt('把这条内容记为长期记忆（可精简成一句事实）：', suggested);
+  if (fact === null || !fact.trim()) return;
+  const tag = window.prompt('分类标签（可选）：', '') || '';
+  const r = M.addFact(chatState.memory, fact.trim(), { tag: tag.trim() });
+  if (!r.ok) { showToast(r.error === 'limit' ? '记忆已达上限' : '添加失败'); return; }
+  chatState.memory = r.memory;
+  memoryPersist();
+  showToast('已记住，之后的对话会带上它');
+}
+
 function createSession() {
   const s = {
     id: 's-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
@@ -3232,12 +3458,20 @@ function renderHistoryMessages() {
     if (w) el.chatMessages.appendChild(w);
     return;
   }
+  let lastUserAlts = 0;
   chatState.history.forEach((m) => {
+    if (m.role === 'user') lastUserAlts = Array.isArray(m.alts) ? m.alts.length : 0;
     const bubble = appendChatMessage(m.role, m.content);
     // Replay web-search sources that were captured when the answer was made.
     // appendChatMessage returns the bubble node itself.
     if (m.role === 'assistant' && Array.isArray(m.sources) && m.sources.length && bubble) {
       attachSearchSources(bubble, m.sources);
+    }
+    // Restore the reply-variant badge (current = last in the option list).
+    if (m.role === 'assistant' && bubble) {
+      const wrap = bubble.closest('.chat-msg');
+      const badge = wrap && wrap.querySelector('.chat-variant-badge');
+      if (badge) badge.textContent = '版本 ' + (lastUserAlts + 1) + '/' + (lastUserAlts + 1);
     }
   });
   el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
@@ -3392,29 +3626,31 @@ function deleteSession(id) {
   showToast(t('chat.sessionDeleted'));
 }
 
-// --- Time-sensitive hallucination defense (2026-12-10) -----------------
-// A 4B local model cannot know today's GPU prices/models. Worse, once a prior
-// turn in the SAME conversation asserted "RTX 5000 / GDDR6X / DLSS3", the model
-// copies its own stale answer even with a system-level "don't fabricate" rule
-// (verified with real-model A/B probes). System prompts alone are not enough,
-// so these two helpers add deterministic guards that do not trust the model:
+// --- Time-sensitive question detection (rebuilt answer contract) ----------
+// isTimeSensitiveQuestion() still drives auto-web and the soft "use reference
+// values first" rule. The pattern detectors below are retained as diagnostic
+// helpers only: they must NEVER rewrite an answer or strip chat history.
 //   isTimeSensitiveQuestion() - detect questions that need live data
 //   isStaleGpuHallucination() - recognise the concrete fabricated-GPU pattern
 const TIME_SENSITIVE_RE = /最新|最近|当前|目前|现在|今年|去年|明年|20[12]\d|第[一二三四五六七八九十\d]+代|多少钱|价格|售价|发布|上市|出货|排行|排名|销量|最好|最强|最快|新款|现款|在售|下一代|取代|版本|latest|newest|current|price|release|launch|best|ranking/i;
 // Concrete product-model questions ("介绍一下5090吧", "RTX 5090 参数") are
 // just as knowledge-cutoff-sensitive as "最新显卡" — a 4B model will bluff a
 // full spec sheet from memory. Detect a GPU/CPU model token so these get the
-// same hard guard. Kept narrow: grey cards (5000-series professional) and bare
-// years must not trigger it, so "2022年发布的4090" still relies on the guard's
-// factual path rather than being auto-refused.
+// same soft "prefer live reference values" rule. Kept narrow: grey cards
+// (5000-series professional) and bare years must not trigger it.
 // Product-model questions are knowledge-cutoff-sensitive even without words
 // like "最新". \d{3,5}[A-Za-z0-9]* also matches suffixed variants the user
 // actually types: 5090V2 / 5070ti / 5090D / 9070XT. Without this, "介绍一下
 // 5090V2" slipped past the offline fabrication guard (2026-12-10 case).
 const PRODUCT_MODEL_RE = /(?:\b(?:RTX|GTX|RX|Radeon|Arc)\s?)?\b[3-9]\d{3}[A-Za-z]{0,3}\d{0,2}\b/i;
+// AMD X3D CPUs (9800X3D, 7800X3D, 9950X3D...) are concrete models too, but the
+// \b boundary above fails right after a Chinese character, so they slipped
+// past both the auto-web trigger and the fabrication guard. Match the suffix
+// form explicitly without requiring a word boundary before the digits.
+const AMD_X3D_RE = /\d{4}\s?X3D\b/i;
 function isTimeSensitiveQuestion(text) {
   const s = String(text || '');
-  return TIME_SENSITIVE_RE.test(s) || PRODUCT_MODEL_RE.test(s);
+  return TIME_SENSITIVE_RE.test(s) || PRODUCT_MODEL_RE.test(s) || AMD_X3D_RE.test(s);
 }
 // Narrow on purpose: only block the well-known stale-GPU fabrication pattern,
 // never a legitimate answer. Requires an outdated-year anchor together with a
@@ -3434,11 +3670,17 @@ function isStaleGpuHallucination(text) {
 // ALSO not citing any [n] source marker, so a legit "search found nothing"
 // reply is never blocked.
 function isSpeculativeDisclaimer(text) {
-  const a = String(text || '');
+  const a = String(text || '').trim();
   const disclaimer = /无法实时获取|无法(?:访问|获取).{0,6}(?:实时|最新)|由于我无法|鉴于我无法|普遍预期|基于.{0,10}(?:推测|预期|传闻|趋势)|可能.{0,8}(?:尚未|还未)正式发布|传闻中的?产品|不构成购买建议|以.{0,6}官方.{0,6}为准|如果.{0,10}(?:是|为).{0,6}(?:下一代|旗舰)/.test(a);
   if (!disclaimer) return false;
-  const citesSource = /\[\d+\]/.test(a);
-  return !citesSource;
+  // 2026-12-14: a single courtesy disclaimer must NOT void an otherwise good
+  // answer. "以官方为准 / 不构成购买建议" is boilerplate a 4B model appends to
+  // perfectly correct spec answers. Only void when the answer is ESSENTIALLY
+  // nothing but hedging: short, no citation, no concrete facts.
+  if (/\[\d+\]/.test(a)) return false;              // cites sources -> real answer
+  if (/\d+\s?(?:GB|TB|bit|nm|W|TOPS|核心|代)/i.test(a)) return false; // has specs
+  if (a.length > 120) return false;                  // long enough to carry content
+  return true;
 }
 // Offline "list recitation" hallucination. With web search OFF (or no evidence
 // retrieved), small models pad a current-hardware question by reciting every
@@ -3457,15 +3699,10 @@ function isOfflineHardwareHallucination(text) {
   if (/(?:没有|并非|不是|不存在|误写|误传|误认为).{0,14}(?:RTX\s?)?5090|(?:RTX\s?)?5090.{0,14}(?:并不是|并非|不存在|误写|误传|没有这一)/i.test(a)) return true;
   return false;
 }
-const STALE_GPU_REFUSAL = '这类实时信息需要联网搜索才能确认，请打开联网搜索开关后重试。本地模型知识有截止日期，无法可靠回答最新显卡/价格/型号，之前对话里的过时回答也已作废。';
-// Deterministic, citable answer for the offline hardware case: instead of
-// leaving the user with a bare refusal, hand them the verified flagship fact
-// (cross-checked on 2026-12-10) plus a pointer to enable web search for more.
-const OFFLINE_HARDWARE_FALLBACK = '刚才那段回答已作废——本地模型在没有联网时报出了一批不存在的型号（如 RTX 5040/5030/5020），还把 AMD 的 CDNA 架构安到了 N 卡上，也没有 RTX 5090 这回事。\n\n目前 NVIDIA 消费级旗舰是 RTX 5090（Blackwell 架构、32GB GDDR7，2025 年 1 月发布）。想要 5090 / 5090D / 5090D V2 的完整参数对比，请开启联网搜索再问一次，我可以直接联网查给你。';
-// Web search WAS on and returned results, but the model ignored them and
-// produced a disclaimer-only guess. Never let that reach the screen: point the
-// user at the real sources that were actually retrieved instead.
-const SPECULATION_WITH_SOURCES_REFUSAL = '本地模型没有依据刚才联网搜到的资料回答，而是凭记忆推测了一大段——这段回答已作废。联网搜索其实已经找到相关资料，请查看下方「参考来源」；也可以点「重新生成」再试一次（建议先开启深度思考），或换一个更大的模型。';
+// Old replacement strings (STALE_GPU_REFUSAL / OFFLINE_HARDWARE_FALLBACK /
+// SPECULATION_WITH_SOURCES_REFUSAL) are gone. A wrong answer is corrected by
+// giving the model better reference material next turn, not by swapping text
+// the user already watched stream in.
 
 // System context assembled from work mode + attached files. It is injected as
 // a temporary first message, so it never pollutes the saved chat history.
@@ -3477,44 +3714,56 @@ function buildWorkContext(searchEnabled, userText, searchPrefetched, mouthDriven
   const modePrompt = WORK_MODES[mode];
   if (modePrompt) parts.push(modePrompt);
 
+  // Global memory: a small, budget-capped set of stable facts about the user.
+  // Rendered locally (no model call) with lexical relevance ranking so it helps
+  // without eating a small model's context window. Never fatal if malformed.
+  try {
+    if (chatState.memory && chatState.memory.enabled) {
+      const chosen = (window.MemoryStore && window.MemoryStore.selectFacts)
+        ? window.MemoryStore.selectFacts(chatState.memory, String(userText || ''))
+        : (chatState.memory.facts || []).slice(0, 4);
+      if (chosen.length) {
+        parts.push('【长期记忆 · 关于用户的稳定事实，自然采纳，除非与当前对话冲突】\n' + chosen.map((f) => '- ' + f.text).join('\n'));
+        // Touch hit counters locally; persisted on next memory save.
+        if (window.MemoryStore && window.MemoryStore.bumpHits) {
+          chatState.memory = window.MemoryStore.bumpHits(chatState.memory, chosen.map((f) => f.id));
+        }
+      }
+    }
+  } catch (_) { /* memory must never break a chat */ }
+
   // Tool protocol is added ONLY when the current message asks for a tool.
   // A persistent ~270-token manual cost 0.5-2s of prefill before "你好" even
   // on a CUDA 4B model. Bare chat now pays zero prefill for tools it won't use.
   const latest = String(userText || '');
   const wantsTool = /\[\[(ACTION|SCRIPT):|移动|复制|打开|启动|下载|搜|搜索|运行|执行|读取|写入|保存|创建|剪贴板|系统信息|文件|文件夹|网页|网址|应用|软件|电脑/i.test(latest);
-  // Time-sensitive questions ("最新显卡" -> invented "RTX 5000 / GDDR6X / DLSS3")
-  // are knowledge-cutoff hallucinations, not formatting errors. Inject a hard
-  // guard ONLY for these, so bare "你好" still pays zero tool-prefill cost.
+  // Time-sensitive questions need live reference values, but missing data is
+  // NOT a reason to refuse. One short, soft rule; the mouth directive is the
+  // single detailed answer contract when it is present.
   const timeSensitive = isTimeSensitiveQuestion(latest);
   const tools = [];
-  // When the rebuilt mouth supplied its own evidence directive, do NOT also
-  // inject the old ad-hoc web rules — two competing instruction sets were a
-  // source of model confusion. The directive is the single answer rule now.
   if (timeSensitive && !mouthDriven) {
-    // Web search is now prefetched by code (sendChatMessage), not delegated to
-    // a 4B model via [[SEARCH]] markers. If real results were injected, tell it
-    // plainly: cite them, never fall back to memory or disclaimer-then-guess.
-    const liveRule = searchPrefetched
-      ? '联网搜索已经由系统 automatic 执行完毕，真实资料已经附在下面的【联网搜索结果】里。你必须只依据这些资料回答，并用 [编号] 标注来源；严禁说"无法实时获取信息/基于普遍预期推测/可能尚未正式发布"，严禁凭记忆补全资料里没有的型号、参数或年份。资料里写清楚的内容就直接照着说，没写就直说"资料里没有明确说明"。'
-      : (searchEnabled
-        ? '必须先用 [[SEARCH:通用关键词]] 联网搜索，只依据搜索结果回答，并用 [编号] 标注来源；没搜到或结果无关就直说"没有搜到可靠的实时信息"，严禁凭记忆补全型号、参数、数字或年份。严禁写"无法实时获取信息/基于普遍预期推测/可能尚未正式发布"这类免责话术后再按记忆编一大段——搜到了资料就必须引用资料里的具体内容，一份资料都不引用等于没回答。'
-        : '当前联网搜索未开启。你没有可靠的实时信息，必须直接回答"这类实时信息需要联网搜索才能确认，请打开联网搜索开关"，严禁凭记忆编造任何具体型号、参数、显存、版本号、价格或年份——哪怕你"好像记得"也不行。'
-      );
-    tools.push('【时效问题硬性规则】你的训练知识有截止日期，涉及"最新/当前/今年/第几代/价格/发布/排名"的内容可能完全过时。' + liveRule);
+    tools.push('【时效问题】涉及最新/当前/今年/价格/发布/排行的内容可能过时。优先用参考资料里的具体数值并标来源；资料没有就说明大致情况并建议核实，不要编造型号、参数或年份。');
   }
   if (wantsTool) {
     tools.push(
       '你能调用工具。需要操作电脑时，在回答里只写工具标记（单独一行，最多2个）。只读/打开类会自动执行并把结果返回；脚本、写入、移动复制、读文件/剪贴板、下载软件会显示成「执行」卡片，只有用户点击后才运行——没收到结果不要说已执行。',
       '动作：[[ACTION:key|参数]]。key：open_app, open_url, open_path, list_dir, read_file, write_file, move_file, copy_file, run_script, system_info, clipboard_write, download_software。',
+      '浏览器操控（应用内独立窗口，最多2个动作）：browser_open|网址 打开网页；browser_read 读取正文；browser_click|text=按钮文字 或 CSS选择器 点击；browser_type|CSS选择器 | 文字 填表；browser_scroll|1 上下滚动；browser_screenshot|可选png路径 截图；browser_close 关闭。点击/填表/截图会弹确认框，用户点了才执行。',
       '用户目录：' + ((ML && ML.paths && ML.paths.home) || '') + '；桌面：' + ((ML && ML.paths && ML.paths.desktop) || '') + '；下载：' + ((ML && ML.paths && ML.paths.downloads) || '') + '。用户说桌面/下载时展开成这里的完整路径。',
       '移动/复制：[[ACTION:move_file|C:\\源\\文件 -> D:\\目标目录]]；copy_file 同格式但保留源文件。用户说移动文件时就用它，不要回答无法移动。用户只说名字、没给扩展名时直接写名字即可，程序会自动匹配 .lnk/.txt 等常见扩展名。',
       '写文件：[[DOC:完整路径]]正文[[/DOC]] 后接 [[ACTION:write_file|完整路径]]。脚本：[[SCRIPT:PowerShell]]。'
     );
   }
-  if (searchEnabled) {
-    tools.push('联网搜索：[[SEARCH:通用关键词]]。禁止把本地路径、文件名、文件或剪贴板内容写进搜索词。');
+  if (searchEnabled && !searchPrefetched) {
+    tools.push('联网搜索：[[SEARCH:通用关键词]]。禁止把本地路径、文件名、文件、剪贴板或刚读到的网页正文内容写进搜索词。');
+  } else if (searchEnabled && searchPrefetched) {
+    // Search already executed by code this turn. Never give the model a second
+    // [[SEARCH]] instruction — it contradicted the evidence/concept directive
+    // and produced the "没提及/建议查官网" refusal on concept questions.
+    tools.push('本轮联网搜索已由系统执行完毕，不要再输出 [[SEARCH]] 标记。');
   } else if (wantsTool) {
-    tools.push('联网未开启，不能搜索；时效问题直接说不知道。');
+    tools.push('联网未开启，不能搜索；时效问题按已有知识给出大致情况，并建议核实具体数值。');
   }
   if (tools.length) parts.push(tools.join('\n'));
   if (chatState.contextFiles.length) {
@@ -4561,6 +4810,18 @@ function regenerateFromBubble(bubble) {
       if (chatState.history[i].role === 'user' && String(chatState.history[i].content).trim() === userText) { idx = i; break; }
     }
   }
+  // Reply variants: before discarding this turn, archive the current answer
+  // onto the user message so the user can switch back to it later. Keeps the
+  // linear history shape (user/assistant alternating) — alts live on the user.
+  if (idx >= 0) {
+    const userMsg = chatState.history[idx];
+    const oldAssistant = chatState.history[idx + 1];
+    if (userMsg && oldAssistant && oldAssistant.role === 'assistant' && oldAssistant.content) {
+      if (!Array.isArray(userMsg.alts)) userMsg.alts = [];
+      userMsg.alts.push({ content: oldAssistant.content, sources: oldAssistant.sources || null, at: Date.now() });
+      if (userMsg.alts.length > 12) userMsg.alts.shift();
+    }
+  }
   chatState.history = idx >= 0 ? chatState.history.slice(0, idx) : chatState.history.slice(0, -1);
   while (wrap.nextElementSibling) wrap.nextElementSibling.remove();
   wrap.remove();
@@ -4568,6 +4829,61 @@ function regenerateFromBubble(bubble) {
   persistSessions();
   renderChatSessions();
   sendChatMessage();
+}
+
+// Switch an assistant reply to another archived variant. The variants are
+// stored on the PRECEDING user message (userMsg.alts). We swap the current
+// answer into alts and promote the chosen one, keeping history linear.
+function switchVariant(bubble, dir) {
+  if (chatState.streaming) { showToast(t('chat.busy') || '生成中，稍后再试'); return; }
+  const wrap = bubble && bubble.closest ? bubble.closest('.chat-msg') : null;
+  if (!wrap) return;
+  const userWrap = wrap.previousElementSibling;
+  if (!userWrap || !userWrap.classList.contains('user')) { showToast('找不到对应提问'); return; }
+  // Find this user turn in history by DOM order (same technique as regenerate).
+  let userCount = 0;
+  let node = el.chatMessages.firstElementChild;
+  while (node) {
+    if (node.classList && node.classList.contains('user')) {
+      userCount++;
+      if (node === userWrap) break;
+    }
+    node = node.nextElementSibling;
+  }
+  let seen = 0, uIdx = -1;
+  for (let i = 0; i < chatState.history.length; i++) {
+    if (chatState.history[i].role === 'user') {
+      seen++;
+      if (seen === userCount) { uIdx = i; break; }
+    }
+  }
+  if (uIdx < 0) return;
+  const userMsg = chatState.history[uIdx];
+  const assistant = chatState.history[uIdx + 1];
+  if (!userMsg || !assistant || assistant.role !== 'assistant') return;
+  const alts = Array.isArray(userMsg.alts) ? userMsg.alts : [];
+  if (!alts.length) { showToast('没有其它版本'); return; }
+  // Current answer goes into alts; pick a neighbour (wrap-around).
+  const current = { content: assistant.content, sources: assistant.sources || null, at: Date.now() };
+  const insertAt = alts.length; // append current as the last option
+  alts.push(current);
+  const total = alts.length;
+  let pick = ((insertAt + dir) % total + total) % total;
+  const chosen = alts.splice(pick, 1)[0];
+  userMsg.alts = alts;
+  assistant.content = chosen.content;
+  if (chosen.sources) assistant.sources = chosen.sources;
+  else delete assistant.sources;
+  // Re-render this bubble + reattach sources. If the chosen variant had no
+  // sources, remove the stale source box from the previous answer.
+  renderAssistantContent(bubble, chosen.content);
+  const oldSources = wrap.querySelector(':scope > .chat-sources');
+  if (oldSources) oldSources.remove();
+  if (chosen.sources && chosen.sources.length) attachSearchSources(bubble, chosen.sources);
+  const badge = wrap.querySelector('.chat-variant-badge');
+  if (badge) badge.textContent = '版本 ' + (pick + 1) + '/' + total;
+  persistSessions(true);
+  showToast('已切换到版本 ' + (pick + 1) + '/' + total);
 }
 
 function appendChatMessage(role, content, isError) {
@@ -4606,6 +4922,32 @@ function appendChatMessage(role, content, isError) {
     regenBtn.title = '用同一句问题重新回答，会丢弃这条及其之后的对话';
     regenBtn.addEventListener('click', () => regenerateFromBubble(bubble));
     actions.appendChild(regenBtn);
+    const rememberBtn = document.createElement('button');
+    rememberBtn.className = 'chat-msg-copy';
+    rememberBtn.textContent = '💡 记住';
+    rememberBtn.title = '把这条内容记入长期记忆，之后所有对话都会带上';
+    rememberBtn.addEventListener('click', () => rememberFromBubble(bubble));
+    actions.appendChild(rememberBtn);
+    // Reply variants: previous/next archived answer + a count badge.
+    const varWrap = document.createElement('span');
+    varWrap.className = 'chat-variant-wrap';
+    const prevBtn = document.createElement('button');
+    prevBtn.className = 'chat-msg-copy chat-variant-btn';
+    prevBtn.textContent = '‹';
+    prevBtn.title = '上一个回答版本';
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'chat-msg-copy chat-variant-btn';
+    nextBtn.textContent = '›';
+    nextBtn.title = '下一个回答版本';
+    const badge = document.createElement('span');
+    badge.className = 'chat-variant-badge';
+    badge.textContent = '版本 1/1';
+    prevBtn.addEventListener('click', () => switchVariant(bubble, -1));
+    nextBtn.addEventListener('click', () => switchVariant(bubble, 1));
+    varWrap.appendChild(prevBtn);
+    varWrap.appendChild(badge);
+    varWrap.appendChild(nextBtn);
+    actions.appendChild(varWrap);
     // Code-driven "save this answer as a document" — never asks the model to
     // emit [[DOC]]/[[ACTION:write_file]] markers (that path was unreliable on
     // a 4B model). Wrap in a positioned host so the format menu anchors here.
@@ -4739,6 +5081,38 @@ function attachSearchSources(bubble, results) {
   bubble.parentElement.appendChild(box);
 }
 
+// Live markdown while a reply is streaming. Deltas arrive as plain text; writing
+// them with textContent exposed raw **, ### and --- until the final render.
+// Re-render the bubble from its accumulated source at most once per frame so
+// the typing effect stays smooth and syntax never flashes as literal text.
+let streamRenderPending = null;
+function renderStreamingMarkdown(bubble, raw) {
+  const text = String(raw || '');
+  bubble.dataset.raw = text;
+  if (!window.Markdown) { bubble.textContent = text; return; }
+  // Coalesce bursts into one frame, but keep the token in sync with dataset.raw
+  // so the timer below still accepts this normal frame; only a final render
+  // that replaced dataset.raw with a different value invalidates it.
+  if (streamRenderPending && streamRenderPending.bubble === bubble) { streamRenderPending.token = text; return; }
+  streamRenderPending = { bubble, token: text };
+  // A timer (not rAF) still fires when the window is minimized or backgrounded.
+  setTimeout(() => {
+    const pending = streamRenderPending;
+    streamRenderPending = null;
+    if (!pending || !pending.bubble || !pending.bubble.isConnected) return;
+    // The final render may have landed first: never overwrite it with a stale
+    // frame (its dataset.raw is the authoritative final answer).
+    if (pending.bubble.dataset.raw !== pending.token) return;
+    const acc = pending.bubble.dataset.streamRaw || pending.token;
+    try {
+      pending.bubble.innerHTML = Markdown.render(acc);
+      pending.bubble.classList.add('chat-md');
+    } catch (_) {
+      pending.bubble.textContent = acc;
+    }
+  });
+}
+
 // Render an assistant bubble. Sensitive markers ([[SCRIPT:]] and confirm-gated
 // [[ACTION:]] keys) are no longer auto-run by the tool loop: they survive here
 // as explicit "execute" cards. Safe markers were already consumed. Old history
@@ -4748,6 +5122,7 @@ function renderAssistantContent(bubble, raw) {
   // the DOM only holds visible text (tables lose their pipes, code fences,
   // links lose URLs) — copy and "save as note" must use the raw source.
   bubble.dataset.raw = String(raw || '');
+  delete bubble.dataset.streamRaw;
   const docRe = /\[\[DOC:([^\]\r\n]*)\]\]([\s\S]*?)\[\[\/DOC\]\]/g;
   const docs = new Map();
   let dm;
@@ -4796,6 +5171,9 @@ function renderAssistantContent(bubble, raw) {
     move_file: '移动文件', copy_file: '复制文件',
     run_script: '运行脚本', clipboard_write: '写入剪贴板',
     download_software: '下载软件',
+    browser_open: '打开网页', browser_read: '读取网页', browser_click: '点击网页',
+    browser_type: '填写网页', browser_screenshot: '网页截图',
+    browser_scroll: '滚动网页', browser_close: '关闭浏览器',
   };
   const APPS = {
     notepad: '记事本', calc: '计算器', explorer: '文件资源管理器',
@@ -4864,6 +5242,7 @@ const MAX_TOOL_ROUNDS = 4;
 const MANUAL_TOOL_KEYS = new Set([
   'run_script', 'write_file', 'create_file', 'move_file', 'copy_file',
   'download_software', 'read_file', 'clipboard_read',
+  'browser_click', 'browser_type', 'browser_screenshot', 'browser_read',
 ]);
 const TOOL_LABELS = {
   open_app: '打开应用', open_url: '打开网页', open_path: '打开文件或文件夹',
@@ -4871,6 +5250,9 @@ const TOOL_LABELS = {
   list_dir: '列出目录', read_file: '读取文件', system_info: '查看电脑配置',
   clipboard_write: '写入剪贴板', create_file: '创建文本文件',
   write_file: '写入文件', run_script: '运行脚本', download_software: '下载软件',
+  browser_open: '打开网页', browser_read: '读取网页', browser_click: '点击网页',
+  browser_type: '填写网页', browser_screenshot: '网页截图',
+  browser_scroll: '滚动网页', browser_close: '关闭浏览器',
 };
 
 function parseToolCalls(raw) {
@@ -4880,6 +5262,8 @@ function parseToolCalls(raw) {
   const manualKeys = new Set([
     'run_script', 'write_file', 'create_file', 'move_file', 'copy_file',
     'download_software', 'read_file', 'clipboard_read',
+    // Browser mutations must never auto-fire from a model marker.
+    'browser_click', 'browser_type', 'browser_screenshot', 'browser_read',
   ]);
   // [[DOC:path]]...[[/DOC]] carries the actual file body for write_file.
   // Extract it first so the content never leaks into the visible answer.
@@ -5193,7 +5577,13 @@ async function sendChatMessage() {
     details.open = true;
   }
   const webToggle = document.getElementById('chat-web-toggle');
-  const searchEnabled = !!(webToggle && webToggle.checked);
+  // 2026-12-14: factual/time-sensitive questions MUST be searched. If the user
+  // left the web toggle off, auto-enable it for this turn (opt-out via settings
+  // autoWebForFacts). Without this, "5090 显存多少" got a bare "请打开联网搜索"
+  // refusal even though the answer was one web search away.
+  const wantsFacts = isTimeSensitiveQuestion(text);
+  const autoWeb = wantsFacts && chatState.autoWebForFacts !== false;
+  const searchEnabled = !!(webToggle && webToggle.checked) || autoWeb;
 
   // Show progress during the pre-token wait so the answer area is never blank.
   clearPendingStatus();
@@ -5265,6 +5655,17 @@ async function sendChatMessage() {
             if (pack.directive) sysParts.push(pack.directive);
             searchPrefetched = true;
             mouthDriven = true;
+          } else if (pack.directive) {
+            // No usable evidence. Still inject the directive — for stable
+            // concept questions it permits a knowledge-based answer instead of
+            // the "没有具体提及/建议查官网" refusal. No evidence block and no
+            // mouthDriven post-check, so this path cannot fabricate specs.
+            sysParts.push(pack.directive);
+            // Search already ran; mark it prefetched so buildWorkContext does
+            // NOT also tell the model to call [[SEARCH]] — two conflicting
+            // instructions ("answer from knowledge" vs "go search") made the
+            // 4B model give up and emit the refusal.
+            searchPrefetched = true;
           }
           // Sources box: verified facts are labelled so they are not disguised
           // as live search hits.
@@ -5298,18 +5699,9 @@ async function sendChatMessage() {
   let workingHistory = sysParts.length
     ? [{ role: 'system', content: sysParts.join('\n\n') }].concat(chatState.history)
     : chatState.history.slice();
-  // Strip stale GPU hallucinations from the model-facing copy only. The saved
-  // chat history is left intact (user data is never silently rewritten), but a
-  // 4B model must not be able to copy its own earlier fabricated "RTX 5000"
-  // answer into a new reply. This is the pollution case the system guard alone
-  // could not stop (confirmed by real-model probe 2026-12-10).
-  if (isTimeSensitiveQuestion(text)) {
-    workingHistory = workingHistory.map((m) => (
-      m && m.role === 'assistant' && (isStaleGpuHallucination(m.content) || isSpeculativeDisclaimer(m.content))
-        ? { role: 'assistant', content: '（此前回答含过时的显卡型号信息，已被标记为无效，请勿参考或沿用。）' }
-        : m
-    ));
-  }
+  // History is passed through unchanged. Old code rewrote earlier assistant
+  // turns with "invalid answer" markers for a time-sensitive question, which
+  // silently altered the user's conversation and confused later turns.
 
   // Attach pending images to the last user turn in OpenAI multimodal format:
   // { role:'user', content:[{type:'text'},{type:'image_url',...}] }.
@@ -5511,38 +5903,34 @@ async function sendChatMessage() {
     el.chatStop.classList.add('hidden');
   }
 
-  // Final deterministic guard. The rebuilt pipeline (mouthDriven) checks the
-  // answer against the structured evidence: every number/model must exist in
-  // the pack, and failure degrades to a deterministic, citable answer built
-  // from the evidence — never a destructive "enable web search" refusal.
-  // Legacy ad-hoc pattern guards remain for the non-brain path.
+  // The guard is a MARKER, not a judge. composeLive() returns the streamed
+  // text unchanged; a concrete conflict with trusted evidence is recorded in
+  // the log and on the saved assistant turn, but the visible answer stays
+  // exactly what the user watched being generated.
+  let answerConflict = null;
   async function applyAnswerGuard(content) {
-    if (mouthDriven && evidencePack && ML.mouthCheck && content) {
+    const original = String(content || '');
+    if (mouthDriven && evidencePack && ML.mouthCheck && original) {
+      let check = null;
       try {
-        const checked = await ML.mouthCheck(content, evidencePack, questionText);
-        if (checked && typeof checked.content === 'string') return checked;
+        const checked = await ML.mouthCheck(original, evidencePack, questionText);
+        check = checked && checked.check;
       } catch (_) { /* check unavailable: keep model output */ }
-      return { content, degraded: false };
+      const c = check || {};
+      if (c.conflict || (c.unsupported && c.unsupported.length) || c.staleToken) {
+        answerConflict = {
+          reason: String(c.reason || '').slice(0, 300),
+          unsupported: (c.unsupported || []).slice(0, 12),
+          staleToken: c.staleToken || '',
+        };
+        try { ML.log('warn', 'answer conflict marker (text unchanged): ' + answerConflict.reason); } catch (_) {}
+      }
+      return { content: original, degraded: false, check };
     }
-    // Offline fabrication detector matches CONCRETE invented tokens (RTX 5040,
-    // CDNA on GeForce, denying 5090 exists) — near-zero false positive, so it
-    // must NOT sit behind the time-sensitive gate. "介绍一下5090V2" was once
-    // classified non-time-sensitive and leaked the whole fabrication.
-    const offlineFabrication = !mouthDriven && isOfflineHardwareHallucination(content);
-    if (offlineFabrication) return { content: OFFLINE_HARDWARE_FALLBACK, degraded: true };
-    if (isTimeSensitiveQuestion(text)) {
-      const stalePattern = !searchEnabled && isStaleGpuHallucination(content);
-      const guessPattern = isSpeculativeDisclaimer(content) && allSources.length > 0;
-      if (stalePattern) return { content: STALE_GPU_REFUSAL, degraded: true };
-      if (guessPattern) return { content: SPECULATION_WITH_SOURCES_REFUSAL, degraded: true };
-    }
-    return { content, degraded: false };
+    return { content: original, degraded: false };
   }
   const guarded = await applyAnswerGuard(finalContent);
   finalContent = guarded.content;
-  if (guarded.degraded && ML.log) {
-    try { ML.log('info', 'mouth guard degraded answer: ' + ((guarded.check && guarded.check.reason) || '')); } catch (_) {}
-  }
 
   const partial = (bubble.textContent || '').trim();
   if (finalError) {
@@ -5592,6 +5980,16 @@ async function sendChatMessage() {
         last.sources = allSources.map((s) => ({ id: s.id || '', title: s.title || '', url: s.url || '' }));
       }
     }
+    if (answerConflict) {
+      // Non-visible history marker for review; never rendered as a refusal
+      // and never used to rewrite the answer text.
+      for (let i = chatState.history.length - 1; i >= 0; i--) {
+        if (chatState.history[i].role === 'assistant') {
+          chatState.history[i].conflict = answerConflict;
+          break;
+        }
+      }
+    }
     persistSessions();
     renderChatSessions();
     el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
@@ -5639,7 +6037,11 @@ ML.onChatDelta(({ delta, reqId }) => {
     streamBubble = bubbles[bubbles.length - 1];
   }
   clearPendingStatus(); // first real token arrived — drop the progress line
-  streamBubble.textContent += delta;
+  // Keep accumulated source in a data attribute: live markdown re-renders the
+  // bubble, so textContent is no longer a safe accumulator.
+  const streamRaw = (streamBubble.dataset.streamRaw || '') + delta;
+  streamBubble.dataset.streamRaw = streamRaw;
+  renderStreamingMarkdown(streamBubble, streamRaw);
   // Collapse the thinking block once real answer text starts arriving.
   if (!streamThinkCollapsed) {
     const blocks = el.chatMessages.querySelectorAll('.chat-thinking-block');
@@ -6001,12 +6403,17 @@ function renderCustomSkills() {
     const desc = document.createElement('span');
     desc.className = 'ai-tool-desc';
     desc.textContent = sk.desc || '';
+    const share = document.createElement('button');
+    share.className = 'ai-tool-share';
+    share.textContent = '↗';
+    share.title = '分享这个技能（复制成可转发的文本）';
+    share.setAttribute('data-skill-share', String(i));
     const del = document.createElement('button');
     del.className = 'ai-tool-del';
     del.textContent = '×';
     del.title = t('skill.delete');
     del.setAttribute('data-skill-del', String(i));
-    btn.appendChild(badge); btn.appendChild(icon); btn.appendChild(name); btn.appendChild(desc); btn.appendChild(del);
+    btn.appendChild(badge); btn.appendChild(icon); btn.appendChild(name); btn.appendChild(desc); btn.appendChild(share); btn.appendChild(del);
     if (sk.web) {
       const tag = document.createElement('span');
       tag.className = 'ai-tool-tag';
@@ -6062,6 +6469,14 @@ function bindCustomSkills() {
         }
         return;
       }
+      const share = e.target.closest('[data-skill-share]');
+      if (share) {
+        e.stopPropagation();
+        const idx = Number(share.getAttribute('data-skill-share'));
+        const sk = loadCustomSkills()[idx];
+        if (sk) shareSkill(sk);
+        return;
+      }
       const card = e.target.closest('[data-skill-index]');
       if (card) {
         goToChatWithPrompt(card.getAttribute('data-chat-prompt') || '',
@@ -6070,6 +6485,90 @@ function bindCustomSkills() {
     });
   }
 }
+
+// Share one skill as a copy-paste SKILL.md block. Anyone can paste this to an
+// AI assistant ("import this skill") or drop it into a .md file — no account,
+// no marketplace, no upload. Keeps ModelLodge's local-first promise.
+async function shareSkill(sk) {
+  const text = '---\nname: ' + String(sk.name || '未命名技能').replace(/\n/g, ' ') +
+    '\ndescription: ' + String(sk.desc || '').replace(/\n/g, ' ') + '\n---\n\n' +
+    String(sk.prompt || '').trim() + '\n';
+  try {
+    if (devCopy) await devCopy(text);
+    else if (navigator.clipboard) await navigator.clipboard.writeText(text);
+    showToast('技能已复制，发给别人即可导入');
+  } catch (_) {
+    window.prompt('复制下面的文本发给别人：', text);
+  }
+}
+
+// ---- Skill store: curated one-click installs ------------------------------
+let skillStoreCat = '';
+function renderSkillStore() {
+  const grid = document.getElementById('skill-store-grid');
+  const filters = document.getElementById('skill-store-filters');
+  const C = window.SkillCatalog;
+  if (!C || !grid) return;
+  const installed = loadCustomSkills();
+  const installedNames = new Set(installed.map((s) => String(s.name || '').trim().toLowerCase()));
+  // Filters
+  if (filters) {
+    filters.innerHTML = '';
+    const cats = [''].concat(C.categories());
+    for (const cat of cats) {
+      const b = document.createElement('button');
+      b.className = 'skill-store-filter' + (skillStoreCat === cat ? ' active' : '');
+      b.textContent = cat || '全部';
+      b.addEventListener('click', () => { skillStoreCat = cat; renderSkillStore(); });
+      filters.appendChild(b);
+    }
+  }
+  // Cards
+  grid.innerHTML = '';
+  for (const item of C.byCategory(skillStoreCat)) {
+    const card = document.createElement('div');
+    card.className = 'skill-store-card';
+    const has = installedNames.has(String(item.name).toLowerCase());
+    const head = document.createElement('div');
+    head.className = 'skill-store-card-head';
+    const name = document.createElement('strong');
+    name.textContent = item.name;
+    const cat = document.createElement('span');
+    cat.className = 'skill-store-cat';
+    cat.textContent = item.tag + (item.web ? ' · 联网' : '');
+    head.appendChild(name); head.appendChild(cat);
+    const desc = document.createElement('p');
+    desc.textContent = item.desc;
+    const btn = document.createElement('button');
+    btn.className = has ? 'secondary-btn small-btn' : 'primary-btn small-btn';
+    btn.textContent = has ? '✓ 已安装' : '+ 安装';
+    btn.disabled = has;
+    btn.addEventListener('click', () => {
+      const list = loadCustomSkills();
+      const made = C.toSkill(item);
+      if (!list.some((s) => String(s.name || '').trim().toLowerCase() === made.name.toLowerCase())) {
+        list.push(made);
+        saveCustomSkills(list);
+        renderCustomSkills();
+        renderSkillStore();
+        showToast('已安装「' + item.name + '」');
+      }
+    });
+    card.appendChild(head); card.appendChild(desc); card.appendChild(btn);
+    grid.appendChild(card);
+  }
+}
+
+(function bindSkillStore() {
+  const toggle = document.getElementById('skill-store-toggle');
+  const body = document.getElementById('skill-store-body');
+  const chevron = document.getElementById('skill-store-chevron');
+  if (toggle && body) toggle.addEventListener('click', () => {
+    body.classList.toggle('hidden');
+    if (chevron) chevron.textContent = body.classList.contains('hidden') ? '▾' : '▴';
+    if (!body.classList.contains('hidden')) renderSkillStore();
+  });
+})();
 
 // ---- Skill packages: import / export -------------------------------------
 function skillNameKey(skill) {
