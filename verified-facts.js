@@ -52,6 +52,69 @@ const REGISTRY = {
       'RTX 5090 D v2 是目前可买到的国行在售版本。',
     ],
   },
+  // ---- Series existence + positioning ONLY ------------------------------
+  // These counter "U9 并非官方命名" when search is empty. They deliberately
+  // do NOT say which model is "最强" — that changes every generation.
+  'ULTRA9': {
+    entity: 'Intel Core Ultra 9 系列',
+    checkedAt: '2026-12-15',
+    source: {
+      title: 'Intel 酷睿 Ultra 处理器产品页 / 媒体系列综述',
+      url: 'https://www.intel.cn/content/www/cn/zh/processors/core-ultra.html',
+    },
+    facts: [
+      'Intel Core Ultra 9 是英特尔酷睿 Ultra 品牌中的高端系列，定位旗舰级处理器，面向高性能游戏与内容创作。',
+      'Core Ultra 9 与 Ultra 7 / Ultra 5 构成英特尔酷睿 Ultra 家族的高低档次划分。',
+    ],
+  },
+  'ULTRA7': {
+    entity: 'Intel Core Ultra 7 系列',
+    checkedAt: '2026-12-15',
+    source: {
+      title: 'Intel 酷睿 Ultra 处理器产品页 / 媒体系列综述',
+      url: 'https://www.intel.cn/content/www/cn/zh/processors/core-ultra.html',
+    },
+    facts: [
+      'Intel Core Ultra 7 是英特尔酷睿 Ultra 品牌中的中高端系列，定位次于 Ultra 9、高于 Ultra 5。',
+      'Core Ultra 7 属于酷睿 Ultra 家族，是移动端与桌面端常见的主流高性能档位。',
+    ],
+  },
+  'COREI9': {
+    entity: 'Intel Core i9 系列',
+    checkedAt: '2026-12-15',
+    source: {
+      title: 'Intel 酷睿 i9 处理器产品页 / 媒体系列综述',
+      url: 'https://www.intel.cn/content/www/cn/zh/processors/core-i9.html',
+    },
+    facts: [
+      'Intel Core i9 是英特尔酷睿品牌中的高端系列，定位旗舰级桌面与移动处理器。',
+      'Core i9 与 Core i7 / Core i5 构成酷睿家族的高低档次划分；i9 是系列代号，不是单一型号。',
+    ],
+  },
+  'RYZEN9': {
+    entity: 'AMD Ryzen 9 系列',
+    checkedAt: '2026-12-15',
+    source: {
+      title: 'AMD 锐龙处理器产品页 / 媒体系列综述',
+      url: 'https://www.amd.com/zh-cn/processors/ryzen.html',
+    },
+    facts: [
+      'AMD Ryzen 9 是锐龙品牌中的高端系列，定位旗舰级桌面与移动处理器。',
+      'Ryzen 9 与 Ryzen 7 / Ryzen 5 构成锐龙家族的高低档次划分；Ryzen 9 是系列代号，不是单一型号。',
+    ],
+  },
+  'RTX50': {
+    entity: 'NVIDIA GeForce RTX 50 系列',
+    checkedAt: '2026-12-15',
+    source: {
+      title: 'NVIDIA GeForce 显卡规格对比页 / 媒体系列综述',
+      url: 'https://www.nvidia.cn/geforce/graphics-cards/compare/',
+    },
+    facts: [
+      'NVIDIA GeForce RTX 50 系列是英伟达面向游戏与内容创作的消费级显卡系列，覆盖旗舰到主流档次。',
+      'RTX 50 系列包括 RTX 5090、RTX 5090 D、RTX 5080 等型号；该系列是代号，具体型号要看完整命名。',
+    ],
+  },
 };
 
 // Normalise an entity token for registry lookup: 5090 d v2 -> 5090V2.
@@ -73,7 +136,9 @@ function lookup(tokens, opts = {}) {
     const family = /^5090/.test(hits[0].key);
     if (family) {
       for (const k of Object.keys(REGISTRY)) {
-        if (!seen.has(k)) { hits.push({ key: k, ...REGISTRY[k] }); seen.add(k); }
+        // Only the 5090 family expands; series-positioning entries (ULTRA9,
+        // RTX50, ...) are hit by their own canonical token, never as a bonus.
+        if (/^5090/.test(k) && !seen.has(k)) { hits.push({ key: k, ...REGISTRY[k] }); seen.add(k); }
       }
     }
   }
