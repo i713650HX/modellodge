@@ -32,6 +32,15 @@
     // Any non-http(s) link target: drop the scheme entirely so dangerous
     // strings like javascript: never survive even as visible text.
     s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => label);
+    // Clean LaTeX-style escapes left by some models in prose. Code spans are
+    // still \u0000Cn placeholders here and fenced blocks never enter inline(),
+    // so literal escapes inside code stay untouched.
+    // \$...\$ usually means a math-ish span: keep `to` as text there
+    // (1.2\$to\$ DDR2 -> 1.2$to$ DDR2); a standalone \to becomes an arrow.
+    s = s.replace(/\\\$([^\\\n]*?)\\\$/g, (m, body) => '$' + body.replace(/\\to\b/g, 'to') + '$')
+      .replace(/\\\$/g, '$')
+      .replace(/\\(?:rightarrow|Rightarrow|longrightarrow)\b/g, '→')
+      .replace(/\\to\b/g, '→');
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
     // Upgrade web citations [s1][s12] -> compact clickable superscript chips
