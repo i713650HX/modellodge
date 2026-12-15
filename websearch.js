@@ -16,10 +16,12 @@ const CURRENT_YEAR = new Date().getFullYear();
 // more reliable from mainland China; www.bing.com is the fallback.
 const SOURCES = [
   { key: 'cn', host: 'cn.bing.com', kind: 'bing' },
-  { key: 'www', host: 'www.bing.com', kind: 'bing' },
-  // Only reached when both Bing endpoints fail. DuckDuckGo's HTML endpoint
-  // needs no key and often works where Bing's layout changed.
+  // Promoted from third to second: DDG needs no key, is reachable from the
+  // same network as Bing for most users, and its snippets are often better
+  // for English concept queries. No Exa/Parallel MCP integration here — a
+  // future provider only needs a new SOURCES entry + parser.
   { key: 'ddg', host: 'html.duckduckgo.com', kind: 'ddg' },
+  { key: 'www', host: 'www.bing.com', kind: 'bing' },
 ];
 
 let proxyUrl = '';
@@ -93,6 +95,9 @@ function decodeXml(s) {
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
     .replace(/&#39;/g, "'").replace(/&#x27;/gi, "'")
     .replace(/&#0183;/g, '·').replace(/&ensp;/g, ' ').replace(/&nbsp;/g, ' ')
+    // Hex entities (&#x6B63;) must be decoded BEFORE &amp; expands, otherwise
+    // double-encoded snippets arrive as literal "&#x6B63;" text.
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
     .replace(/&amp;/g, '&')
     .replace(/<[^>]+>/g, '')
@@ -216,7 +221,9 @@ function extractFacts(html, keywords, maxChars) {
   for (const part of text.split(/[。；;！!?？\n]/)) {
     const s = part.replace(/\s+/g, ' ').trim();
     if (s.length < 12 || s.length > 260) continue;
-    if (!/\d/.test(s)) continue;
+    // No digit requirement: conceptual sentences ("PyTorch 支持动态图",
+    // "HX 是标压后缀") carry no number but are exactly the evidence a
+    // concept question needs. Keyword hit + ad filter still apply below.
     if (/(广告|登录|注册|加入购物车|优惠券|立即购买)/.test(s)) continue;
     const low = s.toLowerCase();
     if (!keys.some((k) => low.indexOf(k) !== -1)) continue;
@@ -447,15 +454,21 @@ async function searchWeb(query, opts = {}) {
   }
 
   if (!all.length) return { ok: false, results: [], error: lastErr || '搜索失败' };
-  // Discard pages that share no meaningful keyword with the question. This is
-  // the hard gate that removes "十五五规划 / 扩大消费" from a "显卡" question.
+  // SOFT gate: matches are preferred but a false gate must not erase every
+  // result. Non-matches stay in the pool with a 6-point penalty and a warning,
+  // so the caller can tell they are weak rather than treating them as normal
+  // relevant hits. (The brain path applies the same idea at entity level.)
   const keywords = questionKeywords(q);
   const relevant = all.filter((r) => isRelevant(r, keywords));
-  const pool = relevant.length ? relevant : all;   // never return empty on a false gate
-  pool.sort((a, b) => scoreResult(b) - scoreResult(a));
+  const soft = new Set(relevant.length ? all.filter((r) => !relevant.includes(r)) : all);
+  const warnings = [];
+  if (!relevant.length) warnings.push('检索词与问题关键词未直接匹配，结果已降权仅供参考');
+  const ranked = (r) => scoreResult(r) - (soft.has(r) ? 6 : 0);
+  const pool = all.slice();
+  pool.sort((a, b) => ranked(b) - ranked(a));
   // Drop brand home pages, stock quotes, policy articles and encyclopedia stubs.
   // Feeding those to the model is what produced nonsense "40 series" answers.
-  const good = pool.filter((r) => scoreResult(r) > 0);
+  const good = pool.filter((r) => ranked(r) > 0);
   const picked = (good.length >= 2 ? good : pool).slice(0, maxResults);
   // Enrich the top pages with factual sentences (spec tables, release dates).
   // Bounded to 3 pages / ~3.5s each, skipped entirely after the global deadline.
@@ -468,7 +481,7 @@ async function searchWeb(query, opts = {}) {
       } catch (e) { r.excerpt = ''; }
     }));
   }
-  return { ok: true, results: picked, source: usedSource, query: q };
+  return { ok: true, results: picked, source: usedSource, query: q, warnings };
 }
 
 // Spec numbers live in tables/images, so Bing snippets almost never carry
@@ -492,8 +505,9 @@ function verifiedSpecLines(query) {
 }
 
 // Build the system message that injects search results into the chat context.
-// Hard rule: for time-sensitive questions the model must NOT fall back to its
-// stale training data — that is exactly what produced "RTX 40 series" answers.
+// Legacy provider path (superseded by code-driven research + answer mouth).
+// Kept for fallbacks, but aligned with the same contract: references help
+// verify facts; they are not the only allowed source of an answer.
 function buildContextMessage(results, query) {
   if (!results || !results.length) return '';
   const lines = results.map((r, i) => {
@@ -507,13 +521,22 @@ function buildContextMessage(results, query) {
       + '    来源: https://www.nvidia.cn/geforce/graphics-cards/compare/\n    ' + specs.join('\n    '));
   }
   return '【联网搜索结果 · 用户问题：' + query + '】\n'
-    + '以下是刚刚实时检索到的网页资料。回答时必须严格遵守：\n'
-    + '1. 只能依据下面的资料回答。凡涉及最新产品、型号、版本、价格、年份等时效性内容，绝对禁止使用你训练数据里的旧知识（你的知识早已过时）。\n'
-    + '2. 每一个关键结论、数字、型号后面都必须标注来源编号，例如 24GB 显存 [1]。整段回答至少要有 3 处 [编号]。\n'
-    + '3. 资料不完整时，先把资料里明确写出的信息整理出来告诉用户，再说明哪些信息资料里没有。禁止直接甩一句「没找到」或「请查看官网」；严禁用常识推测或用旧知识补全。\n'
-    + '4. 不要编造资料中不存在的型号、参数、数字或来源编号。\n'
-    + '5. 禁止用「可能」「或许」「建议参考官方资料」这类含糊话搪塞。资料里写了什么就肯定地复述什么；资料没写的直接说资料未提及。\n\n'
+    + '以下是刚刚实时检索到的网页参考资料，供你核对事实；资料是参考不是枷锁。\n'
+    + '1. 优先用资料里的具体事实，在数字、型号后面标注来源编号，例如 24GB 显存 [1]。\n'
+    + '2. 资料没讲到的部分，用你自己的知识接着回答，并明确标注「以下为通用知识/未核实」。\n'
+    + '3. 不确定就说明哪里不确定，不要编造型号、参数、价格，也不要把问题推回给用户。\n\n'
     + lines.join('\n');
+}
+
+// DNS / TCP stalls are not covered by req.setTimeout(): a lookup can hang
+// well past the caller's deadline. Race every provider call against a hard
+// timer so research's 14s budget is actually a budget.
+function hardTimeout(promise, ms) {
+  let timer = null;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('请求超时')), Math.max(1, ms));
+  });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
 }
 
 // ---- Raw primitives for search-brain.js -----------------------------------
@@ -521,9 +544,42 @@ function buildContextMessage(results, query) {
 // fact-bearing sentences of one page. All ranking / intent / relevance logic
 // now lives in the brain, not here. Kept exported so the new architecture can
 // reuse the proven transport layer (proxy, SSRF guard, parsers) unchanged.
+
+// In-memory SERP cache: 15 minutes, 200 entries, LRU, lost on process exit.
+// Only searchRaw results are cached — page bodies are always fetched fresh.
+// Time-sensitive questions bypass the cache entirely.
+const SEARCH_LANG = 'zh-hans';
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const CACHE_MAX = 200;
+const CACHE_WARNING = '资料来自 15 分钟内缓存 (English, no dialog content)';
+const TIME_SENSITIVE_RE = /(价格|售价|最新|现在|发布|排行|今日)/;
+const rawCache = new Map();
+function normQueryKey(s) { return String(s || '').replace(/[\s\-_.·]/g, '').toUpperCase(); }
+function cacheKey(query) { return normQueryKey(query) + '|' + SEARCH_LANG; }
+function cacheGet(key) {
+  const hit = rawCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CACHE_TTL_MS) { rawCache.delete(key); return null; }
+  rawCache.delete(key); rawCache.set(key, hit); // LRU touch
+  return hit.value;
+}
+function cacheSet(key, value) {
+  rawCache.set(key, { at: Date.now(), value });
+  while (rawCache.size > CACHE_MAX) rawCache.delete(rawCache.keys().next().value);
+}
+
 async function searchRaw(query, opts = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: false, results: [], error: '搜索词为空' };
+  const bypassCache = TIME_SENSITIVE_RE.test(q);
+  const ckey = cacheKey(q);
+  if (!bypassCache) {
+    const hit = cacheGet(ckey);
+    if (hit) {
+      // Clone every result: callers attach excerpts to their own copies.
+      return { ...hit, results: hit.results.map((r) => ({ ...r })), warnings: [CACHE_WARNING] };
+    }
+  }
   const timeout = opts.timeout || 9000;
   const deadline = Date.now() + (opts.totalTimeout || 11000);
   const remaining = () => Math.max(1, deadline - Date.now());
@@ -535,15 +591,18 @@ async function searchRaw(query, opts = {}) {
     try {
       const isDdg = src.kind === 'ddg';
       const p = isDdg ? '/html/?q=' : '/search?q=';
-      const suffix = isDdg ? '' : '&setlang=zh-hans';
-      const html = await httpGet(
+      const suffix = isDdg ? '' : '&setlang=' + SEARCH_LANG;
+      const html = await hardTimeout(httpGet(
         'https://' + src.host + p + encodeURIComponent(q) + suffix,
         Math.min(isDdg ? 6000 : timeout, remaining())
-      );
+      ), remaining());
       let results = isDdg ? parseDdgHtml(html) : parseBingHtml(html);
       usedSource = src.host;
       if (!results.length && !isDdg && Date.now() < deadline) {
-        const xml = await httpGet('https://' + src.host + '/search?q=' + encodeURIComponent(q) + '&format=rss', Math.min(timeout, remaining()));
+        const xml = await hardTimeout(
+          httpGet('https://' + src.host + '/search?q=' + encodeURIComponent(q) + '&format=rss', Math.min(timeout, remaining())),
+          remaining()
+        );
         results = parseRss(xml);
       }
       for (const r of results) {
@@ -555,12 +614,17 @@ async function searchRaw(query, opts = {}) {
       if (out.length) break;
     } catch (e) { lastErr = e.message || String(e); }
   }
-  return { ok: out.length > 0, results: out, source: usedSource, error: lastErr };
+  const result = { ok: out.length > 0, results: out, source: usedSource, error: lastErr };
+  if (!bypassCache && result.ok) cacheSet(ckey, result);
+  return result;
 }
 
 async function fetchPageFacts(url, keywords, opts = {}) {
   try {
-    const html = await httpGetPage(url, opts.timeout || 3000);
+    // Same hard guard as searchRaw: a stalled DNS lookup is not covered by
+    // req.setTimeout() and could otherwise blow research's global deadline.
+    const budget = opts.timeout || 3000;
+    const html = await hardTimeout(httpGetPage(url, budget), budget);
     return extractFacts(html, keywords, opts.maxChars || 700);
   } catch (e) { return ''; }
 }
