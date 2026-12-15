@@ -14,6 +14,7 @@ const modelInventory = require('./model-inventory');
 const modelLinks = require('./model-links');
 const contextFit = require('./context-fit');
 const skillPack = require('./skill-pack');
+const scheduler = require('./scheduler');
 
 let mainWindow;
 const APP_VERSION = app.getVersion();
@@ -33,6 +34,20 @@ function sendToMainWindow(channel, data) {
       mainWindow.webContents.send(channel, data);
       return true;
     }
+  } catch (_) {}
+  return false;
+}
+
+// Restore / show / focus the real window with the same destroyed-window guard
+// sendToMainWindow uses. Injected into the scheduler so a clicked task
+// notification opens the app before the renderer highlights its history row.
+function openMainWindow() {
+  try {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents || mainWindow.webContents.isDestroyed()) return false;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return true;
   } catch (_) {}
   return false;
 }
@@ -165,6 +180,7 @@ logger.info('=== ModelLodge ' + APP_VERSION + ' starting ===');
 // dead gateway, with no way for the user to tell what happened.
 app.on('will-quit', () => {
   if (!hasInstanceLock) return; // second instance must not clean the primary's marker
+  try { scheduler.stop(); } catch (_) {} // clear the task timer + pending retries
   // Stop the optional API server and kill the bundled llama-server so neither
   // lingers holding a port or GPU memory.
   try { apiServer.stopServer(); } catch (_) {}
@@ -200,18 +216,35 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  // Minimize to tray while downloads are active; otherwise quit normally.
+  // Minimize to tray while downloads are active, or while the user opted into
+  // tray keep-alive for scheduled tasks. Otherwise quit normally.
   mainWindow.on('close', (e) => {
     if (trayQuitting) return; // explicit quit from tray menu
+    const keepTasks = !!(appSettings.scheduler && appSettings.scheduler.trayKeepAlive)
+      && typeof scheduler.hasPendingTasks === 'function' && scheduler.hasPendingTasks() && !!tray;
+    const busyDownloads = activeDownloadCount > 0 && tray;
     // Only hide-to-tray when a tray actually exists. Otherwise preventing the
     // close leaves a windowless, trayless zombie process (createTray failed).
-    if (activeDownloadCount > 0 && tray) {
+    if (busyDownloads || keepTasks) {
       e.preventDefault();
       mainWindow.hide();
-      if (tray) tray.setToolTip('ModelLodge - ' + activeDownloadCount + ' 个下载进行中（双击恢复）');
+      refreshTrayTooltip();
       if (!trayNotified) {
         trayNotified = true;
-        logger.info('minimized to tray with ' + activeDownloadCount + ' active downloads');
+        logger.info('minimized to tray with ' + activeDownloadCount + ' active downloads, keepTasks=' + !!keepTasks);
+      }
+      if (keepTasks && !trayTasksNotified) {
+        trayTasksNotified = true;
+        // User asked for tray keep-alive: tell them once that closing the
+        // window did NOT quit the app and where the real Exit button is.
+        try {
+          if (tray && typeof tray.displayBalloon === 'function') {
+            tray.displayBalloon({
+              title: 'ModelLodge · 计划任务仍在运行',
+              content: '计划任务仍在后台运行，右键托盘图标 → 退出可完全关闭。',
+            });
+          }
+        } catch (_) { /* balloon is best-effort; hide-to-tray must still work */ }
       }
     }
   });
@@ -274,6 +307,20 @@ function buildMenu() {
 let tray = null;
 let trayQuitting = false;
 let trayNotified = false;
+let trayTasksNotified = false; // one-time background-run balloon for scheduled tasks
+
+function refreshTrayTooltip() {
+  if (!tray) return;
+  const pending = typeof scheduler.snapshotTasks === 'function'
+    ? scheduler.snapshotTasks().filter((t) => t.enabled && Number.isFinite(t.nextRunAt) && t.nextRunAt > Date.now()).length
+    : 0;
+  const parts = [];
+  if (activeDownloadCount > 0) parts.push(activeDownloadCount + ' 个下载进行中');
+  if (pending > 0) parts.push(pending + ' 个待运行计划任务');
+  tray.setToolTip(parts.length
+    ? 'ModelLodge - ' + parts.join('，') + '（双击恢复）'
+    : 'ModelLodge - 本地模型管理器');
+}
 
 function createTray() {
   try {
@@ -282,10 +329,20 @@ function createTray() {
     let icon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
     if (icon.isEmpty()) icon = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
     tray = new Tray(icon);
-    tray.setToolTip('ModelLodge - 本地模型管理器');
+    refreshTrayTooltip();
     const ctx = Menu.buildFromTemplate([
       { label: '打开 ModelLodge', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
       { label: '下载任务', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); sendToMainWindow('menu-download'); } } },
+      {
+        label: '计划任务',
+        click: () => {
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+          sendToMainWindow('menu-scheduler');
+        },
+      },
       { type: 'separator' },
       { label: '退出', click: () => { trayQuitting = true; app.quit(); } },
     ]);
@@ -368,6 +425,27 @@ app.whenReady().then(async () => {
     }
   } catch (e) { logger.error('api-server restore failed', e); }
 
+  // Scheduled tasks: app-runtime timer only. main.js keeps ownership of
+  // settings.json, global memory and the skill catalog; inject those pieces
+  // so scheduler.js never needs a circular require of main.js.
+  try {
+    scheduler.start({
+      userDataDir: app.getPath('userData'),
+      sendToMainWindow,
+      openMainWindow,
+      getMainWindow: () => mainWindow,
+      onSchedulerStateChange: refreshTrayTooltip,
+      getSettings: () => appSettings.scheduler || {},
+      persistSettings: (s) => {
+        appSettings.scheduler = s;
+        atomicWriteJson(settingsPath, appSettings, true);
+      },
+      loadApiSkills,
+      getMemoryPrompt: (question) => memoryStore.renderMemory(globalMemory, question),
+      engine, contextFit, websearch, actions, logger,
+    });
+  } catch (e) { logger.error('scheduler start failed', e); }
+
   // Crash follow-up on next launch. Two modes, both WITHOUT any upload:
   //   autoCrashIssue = true  -> open the pre-filled Issue draft in the browser
   //                            once for any report not yet drafted, then flag it.
@@ -398,9 +476,13 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-  // Keep running in tray when downloads are active or tray exists (Windows).
+  // Keep running in tray when downloads are active or scheduled tasks need us
+  // and the user enabled tray keep-alive (default off).
   if (process.platform === 'darwin') return;
   if (tray && activeDownloadCount > 0) return; // stay alive for downloads
+  const keepTasks = !!(appSettings.scheduler && appSettings.scheduler.trayKeepAlive)
+    && typeof scheduler.hasPendingTasks === 'function' && scheduler.hasPendingTasks();
+  if (tray && keepTasks && !trayQuitting) return; // stay alive for scheduled tasks
   // If the tray icon failed to create, closing the window must quit outright —
   // otherwise the process lingers with no window and no tray (invisible zombie).
   if (!tray || activeDownloadCount === 0 || trayQuitting) app.quit();
@@ -410,11 +492,7 @@ app.on('window-all-closed', () => {
 let activeDownloadCount = 0;
 ipcMain.on('download-active-count', (event, count) => {
   activeDownloadCount = count;
-  if (tray) {
-    tray.setToolTip(count > 0
-      ? 'ModelLodge - ' + count + ' 个下载进行中（双击恢复）'
-      : 'ModelLodge - 本地模型管理器');
-  }
+  refreshTrayTooltip();
   if (count === 0) trayNotified = false;
 });
 
@@ -682,6 +760,22 @@ ipcMain.handle('worknote-delete', async (event, id) => {
   workNotes = workNotes.filter((n) => n.id !== id);
   try { atomicWriteJson(workNotesPath, workNotes, true); return { ok: true }; }
   catch (err) { return { ok: false, error: err.message }; }
+});
+
+// ---- Global memory: stable facts shared across every chat session ----
+const memoryStore = require('./memory-store');
+const memoryPath = path.join(app.getPath('userData'), 'memory.json');
+let globalMemory = memoryStore.emptyMemory();
+try {
+  if (fs.existsSync(memoryPath)) globalMemory = memoryStore.normalizeMemory(loadJsonSafe(memoryPath, globalMemory));
+} catch (_) { globalMemory = memoryStore.emptyMemory(); }
+
+ipcMain.handle('memory-load', async () => globalMemory);
+ipcMain.handle('memory-save', async (event, payload) => {
+  const normalized = memoryStore.normalizeMemory(payload);
+  globalMemory = normalized;
+  try { atomicWriteJson(memoryPath, normalized, true); return { ok: true, memory: normalized }; }
+  catch (err) { return { ok: false, error: err.message, memory: normalized }; }
 });
 
 ipcMain.handle('load-notes', async () => notes);
@@ -1097,6 +1191,7 @@ ipcMain.handle('export-chat-md', async (event, content, suggestedName, format) =
 });
 
 // ---- Curated software catalogue + controlled computer actions ----
+const actions = require('./actions');
 const { executeAction } = require('./actions');
 const { listSoftware } = require('./software-catalog');
 
@@ -1500,6 +1595,7 @@ ipcMain.handle('load-settings', async () => ({
     lan: !!(appSettings.apiServer && appSettings.apiServer.lan),
     port: (appSettings.apiServer && appSettings.apiServer.port) || 1234,
   },
+  scheduler: scheduler.normalizeSettings(appSettings.scheduler),
   engineTuning: Object.assign(
     { kvCacheType: 'auto', draftModel: '', parallel: 1, flashAttn: false, threads: 0, mmproj: '' },
     appSettings.engineTuning || {}
@@ -1517,6 +1613,9 @@ ipcMain.handle('load-settings', async () => ({
   // thinking OFF, so a fresh or lost config always uses the fast path.
   gpuEnabled: appSettings.gpuEnabled !== false,
   thinkingEnabled: appSettings.thinkingEnabled === true,
+  // 2026-12-14: factual/time-sensitive questions must be searched, not refused
+  // because the user forgot to flip the web toggle. Opt-out available.
+  autoWebForFacts: appSettings.autoWebForFacts !== false,
 }));
 
 ipcMain.handle('save-settings', async (event, settings) => {
@@ -1536,6 +1635,9 @@ ipcMain.handle('save-settings', async (event, settings) => {
     }
     if (typeof settings.autoCrashIssue === 'boolean') {
       appSettings.autoCrashIssue = settings.autoCrashIssue;
+    }
+    if (typeof settings.autoWebForFacts === 'boolean') {
+      appSettings.autoWebForFacts = settings.autoWebForFacts;
     }
     if (typeof settings.proxy === 'string') {
       appSettings.proxy = settings.proxy.trim();
@@ -1597,6 +1699,13 @@ ipcMain.handle('save-settings', async (event, settings) => {
       if (norm.fallback !== modelRouter.ENGINE_TARGET && !validIds.has(norm.fallback)) norm.fallback = modelRouter.ENGINE_TARGET;
       appSettings.router = norm;
       apiServer.setRouterConfig(norm);
+    }
+    // Scheduler settings are a nested whitelist: booleans only, never passed
+    // through blindly. applySettings also updates the live timer immediately.
+    if (settings.scheduler && typeof settings.scheduler === 'object') {
+      const sched = scheduler.normalizeSettings(Object.assign({}, appSettings.scheduler, settings.scheduler));
+      appSettings.scheduler = sched;
+      scheduler.applySettings(sched);
     }
     if (typeof settings.onboardingDone === 'boolean') appSettings.onboardingDone = settings.onboardingDone;
     if (typeof settings.gpuEnabled === 'boolean') appSettings.gpuEnabled = settings.gpuEnabled;
@@ -2819,24 +2928,22 @@ ipcMain.handle('research', async (event, query, opts) => {
     // Pre-render the two strings the renderer needs, so the renderer never has
     // to require Node modules (contextIsolation: true).
     pack.evidenceText = searchBrain.renderEvidence(pack);
-    pack.directive = answerMouth.buildDirective(pack);
+    pack.directive = answerMouth.buildDirective(pack, query);
     return pack;
   } catch (err) {
     const bad = { ok: false, question: String(query || ''), sources: [], facts: [], gaps: [], warnings: [err.message || String(err)] };
     bad.evidenceText = '';
-    bad.directive = answerMouth.buildDirective(bad);
+    bad.directive = answerMouth.buildDirective(bad, query);
     return bad;
   }
 });
 
-// Post-generation mouth check: verify the model's answer against the evidence
-// pack. On failure the main process returns a deterministic, citable answer
-// built straight from the evidence instead of a destructive refusal.
+// Post-generation mouth check: verify() only records concrete conflicts for
+// logs/history; composeLive() is pass-through, so text already streamed to the
+// user is NEVER replaced. The stricter compose() fallback stays non-live.
 ipcMain.handle('mouth-check', async (event, answer, evidence, question) => {
   try {
-    // Live answers were already shown to the user as they streamed. Keep the
-    // text they saw unless there is a hard contradiction; compose() (still used
-    // by audits) is stricter and may swap in a fallback over a missing [n].
+    // No degradation on this path: return exactly what the user saw.
     return answerMouth.composeLive(answer, evidence, question);
   } catch (err) {
     return { content: String(answer || ''), degraded: false, check: { ok: true, reason: 'check unavailable' } };
@@ -2862,6 +2969,7 @@ ipcMain.handle('chat-abort', async (event, reqId) => {
 
 // Chat against the built-in engine (llama.cpp OpenAI-compatible endpoint).
 ipcMain.handle('engine-chat', async (event, messages, opts) => {
+  scheduler.markUserChat(true); // scheduled generation yields to the user
   const reqId = (opts && opts.reqId) || '';
   const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
   const forwardThink = deltaForwarder(event.sender, 'chat-reasoning', reqId);
@@ -2925,6 +3033,7 @@ ipcMain.handle('engine-chat', async (event, messages, opts) => {
     logger.error('engine-chat failed', err);
     return { ok: false, error: err.message || String(err) };
   } finally {
+    scheduler.markUserChat(false);
     forward.stop();
     forwardThink.stop();
   }
@@ -3014,6 +3123,7 @@ ipcMain.handle('chat-start-llama', async (event, modelPath, opts) => {
 
 // Streaming chat: deltas are pushed to the renderer as 'chat-delta' events.
 ipcMain.handle('chat-send', async (event, backendKey, modelName, messages, opts) => {
+  scheduler.markUserChat(true); // scheduled generation yields to the user
   const reqId = (opts && opts.reqId) || '';
   const forward = deltaForwarder(event.sender, 'chat-delta', reqId);
   try {
@@ -3025,6 +3135,7 @@ ipcMain.handle('chat-send', async (event, backendKey, modelName, messages, opts)
     telemetry.record('chat_fail');
     return { ok: false, error: err.message || String(err) };
   } finally {
+    scheduler.markUserChat(false);
     forward.stop();
   }
 });
