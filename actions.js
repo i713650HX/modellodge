@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const { findSoftware } = require('./software-catalog');
 const { downloadFile } = require('./downloader');
+const { BROWSER_ACTIONS } = require('./browser-control');
 
 const APP_ALIASES = {
   notepad: { label: '记事本', target: 'notepad.exe' },
@@ -46,6 +47,13 @@ const ACTION_LABELS = {
   run_script: '运行 PowerShell 脚本',
   clipboard_write: '写入剪贴板',
   clipboard_read: '读取剪贴板',
+  browser_open: '打开网页（应用内浏览器）',
+  browser_read: '读取网页正文',
+  browser_click: '点击网页元素',
+  browser_type: '填写网页输入框',
+  browser_screenshot: '网页截图',
+  browser_scroll: '滚动网页',
+  browser_close: '关闭浏览器窗口',
 };
 
 // Actions that must show a confirmation dialog before doing anything.
@@ -54,6 +62,9 @@ const ACTION_LABELS = {
 const CONFIRM_KEYS = new Set([
   'run_script', 'write_file', 'create_file', 'download_software', 'read_file', 'clipboard_read',
   'move_file', 'copy_file',
+  // Browser mutations: clicking / typing / screenshot-writing can change real
+  // web state or write files, so they go through the same confirmation card.
+  'browser_click', 'browser_type', 'browser_screenshot', 'browser_read',
 ]);
 
 const MAX_SCRIPT_MS = 30000;
@@ -200,7 +211,19 @@ function runPowerShell(script) {
   });
 }
 
-async function confirmAction(key, param, mainWindow, scriptText) {
+// Unattended scheduled tasks set a one-shot token for the duration of ONE
+// executeAction call. A module-level boolean was a time window: any user
+// action landing in that window skipped its own confirmation dialog. The
+// token is bound to the caller's identity instead — an interactive call has
+// no token (or a different one) and therefore always gets its dialog.
+// Default null: interactive behaviour is completely unchanged.
+let unattendedGate = null;
+function setUnattendedGate(token) {
+  unattendedGate = typeof token === 'string' && token ? token : null;
+}
+
+async function confirmAction(key, param, mainWindow, scriptText, unattendedToken) {
+  if (unattendedToken && unattendedToken === unattendedGate) return true;
   const lines = [ACTION_LABELS[key] || key];
   if (key === 'run_script') {
     lines.push('', '模型请求运行以下 PowerShell 脚本：', '', scriptText.slice(0, 1400) || '(空脚本)');
@@ -217,6 +240,14 @@ async function confirmAction(key, param, mainWindow, scriptText) {
     lines.push('', '将读取文件：' + (param || '(未指定)'), '内容会进入对话上下文；若开启联网搜索，请不要把它写进搜索词。');
   } else if (key === 'clipboard_read') {
     lines.push('', '将读取剪贴板内容进入对话上下文。若开启联网搜索，请不要把它写进搜索词。');
+  } else if (key === 'browser_read') {
+    lines.push('', '将读取当前网页的正文进入对话上下文。若开启联网搜索，请不要把其内容写进搜索词。');
+  } else if (key === 'browser_click') {
+    lines.push('', '将在应用内浏览器点击：' + (param || '(未指定)'), '只作用于独立浏览器窗口，不会影响你日常用的浏览器。');
+  } else if (key === 'browser_type') {
+    lines.push('', '将在应用内浏览器填写：' + (param || '(未指定)').slice(0, 160), '只作用于独立浏览器窗口。');
+  } else if (key === 'browser_screenshot') {
+    lines.push('', '将截取应用内浏览器画面并保存到「图片」文件夹（若填写的路径在桌面/下载目录内则存到那里）：' + (param ? String(param).slice(0, 80) : '默认文件名') + '。已有同名文件不会被覆盖。');
   }
   const r = await dialog.showMessageBox(mainWindow, {
     type: 'question',
@@ -364,6 +395,18 @@ function transferPath(src, target, copyOnly) {
 // Returns { ok, message, canceled?, info?, output? }. mainWindow is used for dialogs.
 async function executeAction(key, rawParam, mainWindow, opts = {}) {
   const param = String(rawParam || '').trim();
+  // Browser control (2026-12-14): dedicated in-app Chromium window, isolated
+  // session, mutating steps gated by the same confirmation dialog.
+  if (Object.prototype.hasOwnProperty.call(BROWSER_ACTIONS, key)) {
+    const def = BROWSER_ACTIONS[key];
+    // CONFIRM_KEYS is the single source of truth — keep it in sync with the
+    // renderer's manualKeys. Using def.confirm here silently skipped the
+    // dialog for browser_read even though it was listed in CONFIRM_KEYS.
+    if (CONFIRM_KEYS.has(key) && !(await confirmAction(key, param, mainWindow, undefined, opts.unattendedToken))) {
+      return { ok: false, canceled: true };
+    }
+    return await def.fn(param);
+  }
   switch (key) {
     case 'open_app': {
       const hit = APP_ALIASES[param.toLowerCase()];
@@ -411,7 +454,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
     }
     case 'read_file': {
       if (!param) return { ok: false, error: '没有给出文件路径' };
-      if (!(await confirmAction('read_file', param, mainWindow))) return { ok: false, canceled: true };
+      if (!(await confirmAction('read_file', param, mainWindow, undefined, opts.unattendedToken))) return { ok: false, canceled: true };
       try {
         const st = fs.statSync(param);
         if (st.size > 4 * 1024 * 1024) return { ok: false, error: '文件超过 4MB，请先截取需要的部分' };
@@ -431,7 +474,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
     }
     case 'create_file':
     case 'write_file': {
-      if (!(await confirmAction(key, param, mainWindow))) return { ok: false, canceled: true };
+      if (!(await confirmAction(key, param, mainWindow, undefined, opts.unattendedToken))) return { ok: false, canceled: true };
       const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
         title: key === 'write_file' ? '写入文件' : '保存文本文件',
         defaultPath: param || '新建文档.txt',
@@ -469,7 +512,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
       if (protectedPath(path.dirname(target)) || protectedPath(target)) {
         return { ok: false, error: '出于系统安全考虑，不允许写入 Windows / Program Files / ProgramData' };
       }
-      if (!(await confirmAction(key, src + '  →  ' + target, mainWindow))) return { ok: false, canceled: true };
+      if (!(await confirmAction(key, src + '  →  ' + target, mainWindow, undefined, opts.unattendedToken))) return { ok: false, canceled: true };
       try {
         const r = transferPath(src, target, key === 'copy_file');
         const verb = key === 'move_file' ? '已移动' : '已复制';
@@ -490,7 +533,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
       return { ok: true, message: '已写入剪贴板（' + param.length + ' 字符）' };
     }
     case 'clipboard_read': {
-      if (!(await confirmAction('clipboard_read', '', mainWindow))) return { ok: false, canceled: true };
+      if (!(await confirmAction('clipboard_read', '', mainWindow, undefined, opts.unattendedToken))) return { ok: false, canceled: true };
       const text = clipboard.readText();
       return { ok: true, message: text || '(剪贴板为空)', output: text };
     }
@@ -499,7 +542,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
       if (!sw) return { ok: false, error: '软件目录里没有「' + param + '」。可以说一个目录里的名字，或让我打开官网。' };
       // SECURITY: downloads from an AI-proposed action always require a native
       // confirmation. Do not bypass this by calling downloadFile elsewhere.
-      if (!(await confirmAction('download_software', sw.name, mainWindow))) return { ok: false, canceled: true };
+      if (!(await confirmAction('download_software', sw.name, mainWindow, undefined, opts.unattendedToken))) return { ok: false, canceled: true };
       const task = {
         id: 'sw-' + Date.now(),
         url: sw.url,
@@ -527,7 +570,7 @@ async function executeAction(key, rawParam, mainWindow, opts = {}) {
       if (!script || !script.trim()) return { ok: false, error: '脚本为空' };
       const reason = scriptBlockReason(script);
       if (reason) return { ok: false, error: reason + '，已拒绝执行' };
-      if (!(await confirmAction('run_script', '', mainWindow, script))) return { ok: false, canceled: true };
+      if (!(await confirmAction('run_script', '', mainWindow, script, opts.unattendedToken))) return { ok: false, canceled: true };
       const res = await runPowerShell(script);
       let msg = '';
       if (res.timedOut) msg = '脚本执行超时（30 秒），已终止。\n';
@@ -552,6 +595,7 @@ module.exports = {
   ACTION_LABELS,
   APP_ALIASES,
   CONFIRM_KEYS,
+  setUnattendedGate,
   scriptBlockReason,
   runPowerShell,
 };
