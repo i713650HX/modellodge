@@ -1,6 +1,6 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.6.6-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.6.6) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
+[![Version](https://img.shields.io/badge/version-2.7.0-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.7.0) [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases) [![Stars](https://img.shields.io/github/stars/i713650HX/modellodge)](https://github.com/i713650HX/modellodge/stargazers)
 
 > **唯一官方仓库**：[github.com/i713650HX/modellodge](https://github.com/i713650HX/modellodge)。搜到的同名文章、modellodge.com 等站点跟本项目无关，安装包只认本仓库的 [Releases](https://github.com/i713650HX/modellodge/releases)，下载后按下面的 SHA256 核对。
 
@@ -105,7 +105,7 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 
 ### 主程序
 
-下载 `ModelLodge-Setup-2.6.6.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.6.6 是当前正式版**：把 ModelLodge 从本地模型管理器推进为「本地 AI 调度中枢」——新增智能模型路由（按复杂度自动分流 + 备用节点 + 熔断 + header 强制指定）、API 请求面板（实时请求、筛选、P50/P95、CSV 导出）、技能即 API 工作流（每个技能注册为 `skill:<名称>` 模型，可被 Cherry Studio 等客户端直接调用，支持 `{{input}}`/`{{args.x}}`/`{{skill:x}}` 嵌套与技能包导入导出）、办公模板库（会议纪要/周报/商务邮件/项目方案/PPT 大纲/复盘）；并大修了联网对话质量（核验事实优先、过滤网页标题与百科报价站、统一证据口径、修掉数字词干误判）。脚本/文件类工具改为手动「执行」卡片，不再自动弹原生确认框。此前 2.6.5 的开发者页、自定义技能、默认浅色及所有累积修复全部包含在内。从旧版升级的用户请直接装本版。
+下载 `ModelLodge-Setup-2.7.0.exe`（Windows x64，NSIS 安装向导，无需管理员权限），双击安装即可。**2.7.0 是当前正式版**：联网回答质量大修——系列代号（U9/i9/Ultra 9）能正确识别并触发有效搜索、代际串台与凭空编造型号的问题从根上修掉；回答改为「证据是参考不是枷锁、不确定就说明而非拒答」的约定，彻底移除了生成后替换答案的审判层；新增计划任务（一次性/每天/每周/每隔，提醒/对话/技能/工具 + 运行历史 + 可选托盘常驻）；界面收敛为可伸缩「详细设置」+ 来源胶囊/抽屉 + 窄窗可滚 + 流式 Markdown 渲染。2.6.6 的智能路由、API 请求面板、技能即工作流及所有累积修复全部包含在内。从旧版升级的用户请直接装本版。
 
 **此前版本保留的修复**：全新三栏界面、AI 工具箱（4 类 14 张任务卡）、Markdown 真渲染 + 工作面板 + 笔记 + 知识库检索、Word/Excel/PDF 导出、四轮稳定性与安全加固；2.5.1 起升级不再清空配置、配置丢失会自动从磁盘找回模型目录；2.5.2 修好 mmproj 冒充主模型、默认显卡加速、停止后立即发新消息；2.5.3 首字响应提速约 6 倍（Qwen3 默认关闭深度思考，"你好"从 1966ms 降到 319ms，可在左侧勾选「深度思考」开启，思考过程实时显示在可折叠区块）。
 
@@ -120,15 +120,15 @@ Windows x64 · Electron 28 · 内置 llama.cpp（CPU / Vulkan）；CUDA 为可�
 PowerShell 校验：
 
 ```powershell
-Get-FileHash "ModelLodge-Setup-2.6.6.exe" -Algorithm SHA256
+Get-FileHash "ModelLodge-Setup-2.7.0.exe" -Algorithm SHA256
 ```
 
 | 文件 | 大小（字节） | SHA256（预期值） |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.6.6.exe` | 98,265,323 | `2a615244ee0df31f01ac504afb09a9422ece2bf5ad8608742cb5aa5c0280b7ef` |
+| `ModelLodge-Setup-2.7.0.exe` | 98,323,391 | `809caf5a82174c06dbbe3c90e31ea93dfe5c3c23f601aa9fe34c53acc0794a78` |
 | `ModelLodge-CUDA12-Component.zip`（可选） | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
 
-两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.6.6)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
+两个文件都在同一个 [Release 页面](https://github.com/i713650HX/modellodge/releases/tag/v2.7.0)。下载后若哈希与上表不一致，说明文件不完整或被篡改，请勿安装。
 
 ### CUDA 组件包（可选，仅 NVIDIA）
 
