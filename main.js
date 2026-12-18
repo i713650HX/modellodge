@@ -138,12 +138,14 @@ const crashInit = hasInstanceLock
 // ---- Optional anonymous failure telemetry (opt-in, local-only by default) ----
 telemetry.init(app.getPath('userData'));
 // Non-intrusive update check: runs once, low priority, never blocks startup.
-let updateNotified = false;
+// Remember which version we already pushed, so a long-running app can notify
+// again when a NEWER release appears, without nagging about the same one.
+let lastNotifiedVersion = '';
 function backgroundUpdateCheck() {
-  if (updateNotified) return;
   updates.check(false).then((r) => {
-    if (!r || !r.hasUpdate) return;
-    updateNotified = true;
+    if (!r || !r.hasUpdate || !r.latest) return;
+    if (lastNotifiedVersion === r.latest) return;
+    lastNotifiedVersion = r.latest;
     logger.info('update available: ' + r.latest);
     for (const w of BrowserWindow.getAllWindows()) {
       try { w.webContents.send('update-available', r); } catch (_) {}
@@ -468,6 +470,11 @@ app.whenReady().then(async () => {
 
   // Defer the update check until after first paint so startup stays instant.
   setTimeout(backgroundUpdateCheck, 4000);
+  // Long-running sessions still get a quiet push if a new release appears.
+  // updates.check() has its own 6h cache, and lastNotifiedVersion de-dupes the
+  // event, so this never spams the user or the GitHub API.
+  const updateTimer = setInterval(backgroundUpdateCheck, 6 * 60 * 60 * 1000);
+  if (typeof updateTimer.unref === 'function') updateTimer.unref();
 
   app.on('activate', () => {
     if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
@@ -2922,6 +2929,18 @@ ipcMain.handle('web-search', async (event, query) => {
 // Rebuilt retrieval brain: returns a structured EvidencePack (sources + atomic
 // facts + gaps) instead of a blob of web-page summaries. The renderer feeds it
 // to the answer mouth both for the pre-generation directive and post-check.
+// 2026-12-18: semantic web-need decision. Zero network / zero model call —
+// the renderer asks this before generation to decide auto-web, replacing the
+// brittle product-model regex that missed real questions and matched stray
+// tokens in creative writing.
+ipcMain.handle('decide-web', async (event, query) => {
+  try {
+    return searchBrain.decideWeb(String(query || ''));
+  } catch (err) {
+    return { needsWeb: false, confidence: 'low', reason: 'error', intent: 'general' };
+  }
+});
+
 ipcMain.handle('research', async (event, query, opts) => {
   try {
     const pack = await searchBrain.research(query, opts || {});
