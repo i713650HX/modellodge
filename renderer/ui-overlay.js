@@ -230,6 +230,7 @@
 
     var sourceSets = {};
     var currentKey = null;
+    var latestKey = null;   // newest answer with sources — badge follows this
     var lastCount = 0;
 
     function markButtons(kind) {
@@ -305,6 +306,13 @@
 
     function showSources(key) {
       currentKey = key;
+      // Badge follows whichever answer the user actually opened, so the
+      // number on the button always equals the rows in the drawer.
+      if (sourceSets[key] && sourceSets[key].length) {
+        lastCount = sourceSets[key].length;
+        var b = one('#ui-source-count');
+        if (b) b.textContent = String(lastCount);
+      }
       renderList(key);
       set('sources-open', '1');
       open('sources');
@@ -318,7 +326,12 @@
         if (!hit) return;
         if (hit.id === 'ui-open-work') { open('work'); return; }
         if (hit.id === 'ui-open-sources') {
-          if (currentKey && sourceSets[currentKey]) showSources(currentKey);
+          // 2026-12-18: the badge, the drawer and the inline pill must all read
+          // ONE key. Prefer the newest answer's key; never fall back to a stale
+          // currentKey from a different (now empty) answer — that produced
+          // "来源 12" on the badge while the drawer said "no sources".
+          var target = currentKey && sourceSets[currentKey] ? currentKey : latestKey;
+          if (target && sourceSets[target] && sourceSets[target].length) showSources(target);
           else { renderList(null); open('sources'); }
           return;
         }
@@ -355,7 +368,14 @@
       showSources: showSources,
       register: function (key, sources) {
         sourceSets[key] = sources;
-        lastCount = Math.max(lastCount, sources.length);
+        // 2026-12-18: badge must reflect THIS answer, not the largest count
+        // ever seen in the session. Math.max made an old 12-source answer keep
+        // showing "来源 12" on a later answer that had 7 (or zero) sources.
+        // Track the newest non-empty set so badge + drawer + pill agree.
+        if (sources && sources.length) {
+          latestKey = key;
+          lastCount = sources.length;
+        }
         var badge = one('#ui-source-count');
         if (badge) badge.textContent = String(lastCount);
         if (get('sources-open', '0') === '1' && !document.body.classList.contains('ui-drawer-work')) {
@@ -366,7 +386,12 @@
           }
         }
       },
-      count: function () { return lastCount; }
+      count: function () { return lastCount; },
+      resetCount: function () {
+        lastCount = 0;
+        latestKey = null;
+        currentKey = null;
+      }
     };
   }
 
@@ -430,6 +455,18 @@
     function scan() {
       try { all('.chat-sources', root).forEach(process); }
       catch (err) { console.warn('[ui-overlay] source scan skipped:', err); }
+      // 2026-12-18: if the newest assistant turn has NO source box, the badge
+      // must drop to 0 instead of showing a stale count from an older answer.
+      try {
+        var msgs = all('.chat-msg.assistant', root);
+        var newest = msgs.length ? msgs[msgs.length - 1] : null;
+        var newestHas = !!(newest && one('.chat-sources', newest));
+        if (newest && !newestHas) {
+          var badge = one('#ui-source-count');
+          if (badge) badge.textContent = '0';
+          if (drawer) drawer.resetCount();
+        }
+      } catch (err) { /* cosmetic */ }
     }
 
     function schedule() {
