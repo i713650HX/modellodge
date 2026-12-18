@@ -900,4 +900,55 @@ function renderEvidence(evidence) {
   return lines.join('\n');
 }
 
-module.exports = { analyse, plan, research, renderEvidence, selectFacts, factsFromResult, dedupeFacts, isRelevantSource, isSubstantiveFact };
+// ---- 7. Web-need decision (2026-12-18) ------------------------------------
+// The renderer used to decide "should I search?" with a product-model REGEX.
+// It matched stray tokens like "285HX" in creative writing and missed real
+// questions, so users kept seeing either pointless searches or stale guesses.
+// This is a SEMANTIC decision built on analyse()'s structured output — the
+// same layer that plans real searches. It runs locally with zero network and
+// zero model call, so it adds no latency to the first token. The renderer asks
+// for it via IPC before generation and auto-enables web when needsWeb is true.
+const WEB_YES_RE = /(最新|最近|当前|目前|现在|今年|去年|明年|今日|今天|价格|售价|多少钱|报价|发布|上市|出货|排行|排名|榜单|销量|最好|最强|最快|新款|现款|在售|下一代|取代|停产| latest|newest|current|price|release|launch|best|ranking|vs\b|对比|区别|评测|口碑|值得买|怎么选|推荐)/i;
+// Tasks that are purely local: no external fact can improve them. Explicitly
+// listed so a stray model number in a translation/essay never triggers a search.
+const WEB_NO_RE = /^(?:请|帮我|给我)?(?:翻译|润色|改写|续写|总结|缩写|扩写|写(?:一|篇|段|首|个)?(?:文章|作文|诗|故事|文案|邮件|周报|总结|报告|代码|函数|脚本|标题|摘要)|生成|算命|讲个笑话|说句话|闲聊|陪我聊|你好|Hi\b|Hello\b)/i;
+const CODE_RE = /(?:写|生成|改|优化|解释|调试)[^\n]{0,12}(?:代码|函数|脚本|程序|正则|SQL|CSS|HTML|Python|JavaScript|Java\b|C\+\+|Go\b|Rust)/i;
+
+function decideWeb(question) {
+  const q = String(question || '').trim();
+  if (!q) return { needsWeb: false, confidence: 'high', reason: 'empty', intent: 'general' };
+  // Explicit user instruction always wins (both directions). Opt-out is
+  // checked FIRST: "别联网，帮我查一下 X" contains a search verb too, but the
+  // negation must not be swallowed by the positive rule.
+  if (/(?:不要|不用|别|无需|不需要)(?:再)?(?:联网|上网|搜索|检索)/i.test(q)) {
+    return { needsWeb: false, confidence: 'high', reason: 'explicit-opt-out', intent: 'general' };
+  }
+  if (/(?:请|帮我|麻烦)?(?:联网|上网|搜索|搜一下|查一下|查查|搜搜|检索|百度|google)/i.test(q)) {
+    return { needsWeb: true, confidence: 'high', reason: 'explicit-request', intent: 'general' };
+  }
+  if (WEB_NO_RE.test(q) || CODE_RE.test(q)) {
+    return { needsWeb: false, confidence: 'high', reason: 'local-task', intent: 'general' };
+  }
+  const a = analyse(q);
+  // A concrete SKU / series / spec-or-compare question is cutoff-sensitive:
+  // a 4B model will bluff a spec sheet from memory. This is exactly the case
+  // the old regex tried (and failed) to catch — now it falls out of the
+  // semantic entity analysis instead of a brittle token pattern.
+  const hasSku = a.entities.some((e) => /\d{3,5}/.test(e));
+  const hasSeries = !!(a.seriesEntities && a.seriesEntities.length);
+  if (WEB_YES_RE.test(q)) {
+    return { needsWeb: true, confidence: 'high', reason: 'time-sensitive', intent: a.intent };
+  }
+  if (hasSku || hasSeries) {
+    return { needsWeb: true, confidence: 'high', reason: 'product-entity', intent: a.intent };
+  }
+  // A bare "spec" intent with no SKU/series is usually a concept question
+  // ("解释一下 TCP 三次握手" → entities=[TCP] from a word, not a product).
+  // Only trust compare/spec when there is a real product entity to look up.
+  if ((a.intent === 'compare' || a.intent === 'spec') && (hasSku || hasSeries || a.category)) {
+    return { needsWeb: true, confidence: 'medium', reason: 'compare-or-spec', intent: a.intent };
+  }
+  return { needsWeb: false, confidence: 'medium', reason: 'concept-or-general', intent: a.intent };
+}
+
+module.exports = { analyse, plan, research, decideWeb, renderEvidence, selectFacts, factsFromResult, dedupeFacts, isRelevantSource, isSubstantiveFact };
