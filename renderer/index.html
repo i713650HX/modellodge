@@ -1303,11 +1303,12 @@
         </div>
         <div class="detail-section">
           <div class="detail-label">版本与更新</div>
-          <div class="cmd-hint">默认仅启动时轻声检查一次 GitHub 新版本，只提示、不自动下载、不强制。离线时静默跳过。</div>
+          <div class="cmd-hint">启动时轻声检查一次 GitHub 新版本，长期开着也会每隔几小时复查。有新版本时右上角出现小角标和一条细横幅，可选「稍后再说」或「忽略此版本」。只提示、不自动下载、不强制升级；离线时静默跳过。</div>
           <div id="update-status" class="cmd-hint" style="margin-top:8px">检测中...</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
             <button id="update-check-btn" class="secondary-btn">检查更新</button>
             <button id="update-open-btn" class="secondary-btn">打开 Release 页</button>
+            <button id="update-unskip-btn" class="secondary-btn hidden">取消忽略</button>
           </div>
         </div>
         <div class="detail-section">
