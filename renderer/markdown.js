@@ -51,9 +51,19 @@
     // Code spans are still \u0000Cn placeholders, so a literal "[s1]" inside
     // backticks stays untouched. The authoritative raw text still holds
     // "[sN]" for copy/export (dataset.raw).
-    s = s.replace(/\[(s\d{1,3})\]/gi, (m, id) => (
-      '<sup class="md-cite" data-cite="' + id.toLowerCase() + '" title="查看参考来源">' + id.replace(/^s/i, '') + '</sup>'
-    ));
+    // 2026-12-18: models emit BOTH `[s3]` and `[s4, s11]` (one bracket, several
+    // ids) and bare numeric `[1]` `[2][3]` citations. The old rule only matched
+    // a single `sN`, so grouped/plain citations rendered as literal "[s4, s11]"
+    // and "[1]" text. Expand each id into its own chip; a missing source row
+    // simply makes the chip inert (the click handler no-ops), never breaks text.
+    s = s.replace(/\[((?:s?\d{1,3}\s*,\s*)*s?\d{1,3})\]/gi, (m, group) => {
+      const ids = String(group).split(',').map((x) => x.trim()).filter(Boolean);
+      return ids.map((raw) => {
+        const id = /^s\d/i.test(raw) ? raw.toLowerCase() : 's' + raw;
+        const num = id.replace(/^s/i, '');
+        return '<sup class="md-cite" data-cite="' + id + '" title="查看参考来源">' + num + '</sup>';
+      }).join('');
+    });
     s = s.replace(/\u0000L(\d+)\u0000/g, (m, n) => links[Number(n)] || '');
     s = s.replace(/\u0000C(\d+)\u0000/g, (m, n) => codes[Number(n)] || '');
     return s;
@@ -126,21 +136,34 @@
       // Blockquote
       if (/^>\s?/.test(t)) { flushPara(); out.push('<blockquote class="md-quote">' + inline(t.replace(/^>\s?/, '')) + '</blockquote>'); i++; continue; }
 
+      // 2026-12-18: models sometimes emit a bare list marker with no body
+      // ("2." or "2. " on its own line) which rendered as an empty <li> or as
+      // a stray "<p>2.</p>". Match on the RAW line (trim() used to eat the
+      // trailing space that identifies an item), skip empty items, and drop
+      // a bare marker line entirely. Only emit the list when it has content.
       // Unordered list
-      if (/^[-*+]\s+/.test(t)) {
+      if (/^[-*+](?:\s+|$)/.test(t)) {
         flushPara();
         const items = [];
-        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) { items.push(inline(lines[i].trim().replace(/^[-*+]\s+/, ''))); i++; }
-        out.push('<ul class="md-list">' + items.map((x) => '<li>' + x + '</li>').join('') + '</ul>');
+        while (i < lines.length && /^[-*+](?:\s+|$)/.test(lines[i].trim())) {
+          const body = lines[i].trim().replace(/^[-*+]\s*/, '').trim();
+          if (body) items.push(inline(body));
+          i++;
+        }
+        if (items.length) out.push('<ul class="md-list">' + items.map((x) => '<li>' + x + '</li>').join('') + '</ul>');
         continue;
       }
 
       // Ordered list
-      if (/^\d+[.)]\s+/.test(t)) {
+      if (/^\d+[.)](?:\s+|$)/.test(t)) {
         flushPara();
         const items = [];
-        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) { items.push(inline(lines[i].trim().replace(/^\d+[.)]\s+/, ''))); i++; }
-        out.push('<ol class="md-list">' + items.map((x) => '<li>' + x + '</li>').join('') + '</ol>');
+        while (i < lines.length && /^\d+[.)](?:\s+|$)/.test(lines[i].trim())) {
+          const body = lines[i].trim().replace(/^\d+[.)]\s*/, '').trim();
+          if (body) items.push(inline(body));
+          i++;
+        }
+        if (items.length) out.push('<ol class="md-list">' + items.map((x) => '<li>' + x + '</li>').join('') + '</ol>');
         continue;
       }
 
