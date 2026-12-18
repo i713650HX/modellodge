@@ -1,6 +1,6 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.7.0-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.7.0) [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE.rtf) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases)
+[![Version](https://img.shields.io/badge/version-2.7.1-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.7.1) [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE.rtf) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases)
 
 > 唯一官方仓库是 [github.com/i713650HX/modellodge](https://github.com/i713650HX/modellodge)。安装包只认这里 [Releases](https://github.com/i713650HX/modellodge/releases) 的两个文件，下载完按下面的 SHA256 对一遍。别的地方搜到的同名项目跟这个没关系。
 
@@ -52,20 +52,22 @@ N 卡想要更快？设置里下载一个 CUDA 组件包（713MB，可选），�
 
 ## 下载
 
-| 文件 | 大小 | 说明 |
+| 文件 | 大小（字节） | SHA256 |
 | --- | --- | --- |
-| `ModelLodge-Setup-2.7.0.exe` | 98,323,391 字节 | 主程序，装着就能用 |
-| `ModelLodge-CUDA12-Component.zip` | 747,577,064 字节 | 可选，N 卡驱动 525+ 才值得下 |
+| `ModelLodge-Setup-2.7.1.exe` | 98,325,151 | `f18f30fa777234aee3834f5f216d170b120d7b13329756a5445bd248a7c9c803` |
+| `ModelLodge-CUDA12-Component.zip` | 747,577,064 | `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1` |
+
+主程序装着就能用；CUDA 包可选，N 卡驱动 525+ 才值得下。
 
 校验：
 
 ```powershell
-Get-FileHash "ModelLodge-Setup-2.7.0.exe" -Algorithm SHA256
+Get-FileHash "ModelLodge-Setup-2.7.1.exe" -Algorithm SHA256
 ```
 
-预期 `809caf5a82174c06dbbe3c90e31ea93dfe5c3c23f601aa9fe34c53acc0794a78`。对不上就别装，文件坏了或者被人动过。CUDA 包的校验值是 `ca38e8228327798949eb71711fa9b739a14c4334d8ac7aa0e906165f597444b1`。
+预期 `f18f30fa777234aee3834f5f216d170b120d7b13329756a5445bd248a7c9c803`。对不上就别装，文件坏了或者被人动过。
 
-两个文件都在[同一个 Release 页](https://github.com/i713650HX/modellodge/releases/tag/v2.7.0)。
+两个文件都在[同一个 Release 页](https://github.com/i713650HX/modellodge/releases/tag/v2.7.1)。
 
 **Windows 弹"未知发布者"怎么办？** 个人开发，没买代码签名证书（一年几百到几千，这阶段先不花），所以 SmartScreen 会吓唬你一下。SHA256 对上了就不是病毒，点「更多信息」→「仍要运行」。要是被 Defender 直接拦了，去「Windows 安全中心 → 病毒和威胁防护 → 保护历史记录」里放行。
 
