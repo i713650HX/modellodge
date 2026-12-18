@@ -3642,7 +3642,7 @@ const TIME_SENSITIVE_RE = /最新|最近|当前|目前|现在|今年|去年|明�
 // like "最新". \d{3,5}[A-Za-z0-9]* also matches suffixed variants the user
 // actually types: 5090V2 / 5070ti / 5090D / 9070XT. Without this, "介绍一下
 // 5090V2" slipped past the offline fabrication guard (2026-12-10 case).
-const PRODUCT_MODEL_RE = /(?:\b(?:RTX|GTX|RX|Radeon|Arc)\s?)?\b[3-9]\d{3}[A-Za-z]{0,3}\d{0,2}\b/i;
+const PRODUCT_MODEL_RE = /(?:\b(?:RTX|GTX|RX|Radeon|Arc)\s?)?(?:\b[3-9]\d{3}[A-Za-z]{0,3}\d{0,2}\b|\b[1-9]\d{2,4}[A-Za-z]{1,8}\b)/i;
 // AMD X3D CPUs (9800X3D, 7800X3D, 9950X3D...) are concrete models too, but the
 // \b boundary above fails right after a Chinese character, so they slipped
 // past both the auto-web trigger and the fabrication guard. Match the suffix
@@ -3740,7 +3740,11 @@ function buildWorkContext(searchEnabled, userText, searchPrefetched, mouthDriven
   // Time-sensitive questions need live reference values, but missing data is
   // NOT a reason to refuse. One short, soft rule; the mouth directive is the
   // single detailed answer contract when it is present.
-  const timeSensitive = isTimeSensitiveQuestion(latest);
+  // 2026-12-18: prefer the semantic decision made at send time over the regex.
+  const decision = (chatState && chatState.lastWebDecision);
+  const timeSensitive = (decision && typeof decision.needsWeb === 'boolean')
+    ? decision.needsWeb
+    : isTimeSensitiveQuestion(latest);
   const tools = [];
   if (timeSensitive && !mouthDriven) {
     tools.push('【时效问题】涉及最新/当前/今年/价格/发布/排行的内容可能过时。优先用参考资料里的具体数值并标来源；资料没有就说明大致情况并建议核实，不要编造型号、参数或年份。');
@@ -5104,11 +5108,12 @@ function renderStreamingMarkdown(bubble, raw) {
     // frame (its dataset.raw is the authoritative final answer).
     if (pending.bubble.dataset.raw !== pending.token) return;
     const acc = pending.bubble.dataset.streamRaw || pending.token;
+    const visible = stripBareToolMarkers(acc);
     try {
-      pending.bubble.innerHTML = Markdown.render(acc);
+      pending.bubble.innerHTML = Markdown.render(visible);
       pending.bubble.classList.add('chat-md');
     } catch (_) {
-      pending.bubble.textContent = acc;
+      pending.bubble.textContent = visible;
     }
   });
 }
@@ -5142,8 +5147,8 @@ function renderAssistantContent(bubble, raw) {
   while ((match = scriptRe.exec(raw || ''))) {
     actions.push({ key: 'run_script', param: match[1].trim() });
   }
-  const clean = String(raw || '')
-    .replace(docRe, '').replace(actionRe, '').replace(scriptRe, '').trim();
+  const clean = stripBareToolMarkers(String(raw || '')
+    .replace(docRe, '').replace(actionRe, '').replace(scriptRe, '')).trim();
   // Rich rendering: tables / headings / lists / code must be visible, not raw
   // pipe-and-mark strings. Markdown.render escapes all model text first.
   const pendingHint = actions.length
@@ -5255,8 +5260,21 @@ const TOOL_LABELS = {
   browser_scroll: '滚动网页', browser_close: '关闭浏览器',
 };
 
+// 2026-12-18: a small model sometimes emits a BARE tool marker with no body
+// (e.g. `[[SEARCH]]` on its own line) instead of the wired `[[SEARCH:query]]`.
+// parseToolCalls' body regex requires `:` so it never matched those, and the
+// raw marker streamed straight into the answer bubble. Strip every bare
+// marker form from user-visible text at the single choke point below. Wired
+// markers with a body are still consumed by parseToolCalls / the tool loop.
+function stripBareToolMarkers(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/\[\[(?:SEARCH|ACTION|SCRIPT|DOC|DOC_END|TOOL)\]\]/gi, '')
+    .replace(/\[\[\/(?:SEARCH|ACTION|SCRIPT|DOC|DOC_END|TOOL)\]\]/gi, '')
+    .replace(/\[\[(?:SEARCH|ACTION|SCRIPT|TOOL):?\s*\]\]/gi, '');
+}
+
 function parseToolCalls(raw) {
-  const text = String(raw || '');
+  const text = stripBareToolMarkers(raw);
   // Local copy: office-write-e2e.js extracts this function into a bare
   // `new Function(...)` scope where module-level constants are invisible.
   const manualKeys = new Set([
@@ -5577,11 +5595,18 @@ async function sendChatMessage() {
     details.open = true;
   }
   const webToggle = document.getElementById('chat-web-toggle');
-  // 2026-12-14: factual/time-sensitive questions MUST be searched. If the user
-  // left the web toggle off, auto-enable it for this turn (opt-out via settings
-  // autoWebForFacts). Without this, "5090 显存多少" got a bare "请打开联网搜索"
-  // refusal even though the answer was one web search away.
-  const wantsFacts = isTimeSensitiveQuestion(text);
+  // 2026-12-18: let the retrieval brain DECIDE whether this question needs the
+  // web (semantic entities / intent / explicit user words), not a product-model
+  // regex. Fallback to the old regex if the IPC is unavailable (older preload).
+  let wantsFacts = isTimeSensitiveQuestion(text);
+  let webDecision = null;
+  if (ML.decideWeb) {
+    try {
+      webDecision = await ML.decideWeb(text);
+      if (webDecision && typeof webDecision.needsWeb === 'boolean') wantsFacts = webDecision.needsWeb;
+    } catch (_) { /* keep regex fallback */ }
+  }
+  chatState.lastWebDecision = webDecision; // buildWorkContext reads semantic decision
   const autoWeb = wantsFacts && chatState.autoWebForFacts !== false;
   const searchEnabled = !!(webToggle && webToggle.checked) || autoWeb;
 
@@ -6068,8 +6093,24 @@ ML.onChatReasoning(({ delta, reqId }) => {
   el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
 });
 
-el.chatSend.addEventListener('click', sendChatMessage);
+// 2026-12-18: capture the composer text on pointerdown, BEFORE any blur/IME
+// commit can clear it. A click on 发送 sometimes only moved focus away and
+// sent nothing (the value was already gone by the click handler); the snapshot
+// makes the button reliable regardless of focus/IME race.
+el.chatSend.addEventListener('pointerdown', () => {
+  try { el.chatSend.dataset.pendingText = el.chatInput.value; } catch (_) {}
+});
+el.chatSend.addEventListener('click', () => {
+  try {
+    const snap = el.chatSend.dataset.pendingText;
+    if (snap != null && !el.chatInput.value.trim() && snap.trim()) el.chatInput.value = snap;
+    delete el.chatSend.dataset.pendingText;
+  } catch (_) {}
+  sendChatMessage();
+});
 el.chatInput.addEventListener('keydown', (e) => {
+  // IME composition: Enter commits the candidate, it must NOT send the message.
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     sendChatMessage();
@@ -6798,32 +6839,153 @@ async function runToolSearch() {
 
 // ===== Product layer: update notice / feedback / opt-in telemetry / onboarding =====
 (function initProductLayer() {
-  // --- Update notice -----------------------------------------------------
+  // --- Update notice (non-intrusive push: chip + dismissible banner) -------
+  // 2026-12-18: the old notice was a 2.2s toast buried in collapsed settings,
+  // so users never saw it and it re-appeared on every launch. Now a persistent
+  // (but small) corner chip + a thin banner with "view / later / skip version".
+  // Nothing here downloads, installs, blocks the UI or forces a decision.
+  const UPDATE_SKIP_KEY = 'ml.update.skipVersion';
   const updateStatus = document.getElementById('update-status');
-  function renderUpdate(r) {
-    if (!updateStatus) return;
-    if (!r || r.error && !r.current) { updateStatus.textContent = '暂时无法检查更新（离线？），稍后再试即可。'; return; }
-    if (r.hasUpdate) {
-      updateStatus.innerHTML = '发现新版本 <b>v' + (r.latest || '') + '</b>（当前 v' + (r.current || '') + '）。只提示不强制，可点下方按钮查看。';
-    } else {
-      updateStatus.textContent = '当前已是最新版本 v' + (r.current || '') + '。';
-    }
+  const updUnskip = document.getElementById('update-unskip-btn');
+  let updateChip = null;
+  let updateBanner = null;
+  let lastUpdate = null;
+  let updateDismissedThisRun = false;
+  let updateDismissedFor = '';  // "later"/"close" only silences THIS version
+
+  function skippedVersion() {
+    try { return localStorage.getItem(UPDATE_SKIP_KEY) || ''; } catch (_) { return ''; }
   }
+  function setSkippedVersion(v) {
+    try { v ? localStorage.setItem(UPDATE_SKIP_KEY, v) : localStorage.removeItem(UPDATE_SKIP_KEY); } catch (_) {}
+  }
+  function isSkipped(r) {
+    const s = skippedVersion();
+    return !!(s && r && r.latest && s === r.latest);
+  }
+
+  function mountUpdateUI() {
+    if (updateChip) return;
+    const main = document.querySelector('#chat-view .chat-main');
+    if (!main) return;
+    // ui-overlay.js loads AFTER app.js, so .ui-top-tools may already exist by
+    // the time this deferred mount runs. Fall back to our own equivalent.
+    let tools = main.querySelector('.ui-top-tools');
+    if (!tools) {
+      tools = document.createElement('div');
+      tools.className = 'ui-top-tools ui-update-tools';
+      main.appendChild(tools);
+    }
+    updateChip = document.createElement('button');
+    updateChip.type = 'button';
+    updateChip.id = 'ui-update-chip';
+    updateChip.className = 'ui-top-btn ui-update-chip hidden';
+    updateChip.title = '有新版本可用（只提示，不强制更新）';
+    updateChip.innerHTML = '<span class="ui-update-dot"></span>更新';
+    tools.appendChild(updateChip);
+    updateChip.addEventListener('click', () => {
+      if (updateBanner) updateBanner.classList.remove('hidden');
+    });
+
+    updateBanner = document.createElement('div');
+    updateBanner.id = 'update-banner';
+    updateBanner.className = 'update-banner hidden';
+    main.appendChild(updateBanner);
+    updateBanner.addEventListener('click', (e) => {
+      const act = e.target && e.target.closest && e.target.closest('[data-upd-act]');
+      if (!act) return;
+      const a = act.getAttribute('data-upd-act');
+      if (a === 'open') { ML.updateOpenPage(); return; }
+      if (a === 'later') {
+        updateDismissedThisRun = true;
+        updateDismissedFor = lastUpdate && lastUpdate.latest ? lastUpdate.latest : '';
+        updateBanner.classList.add('hidden');
+        return;
+      }
+      if (a === 'skip' || a === 'close') {
+        if (a === 'skip' && lastUpdate && lastUpdate.latest) setSkippedVersion(lastUpdate.latest);
+        updateDismissedThisRun = true;
+        updateDismissedFor = lastUpdate && lastUpdate.latest ? lastUpdate.latest : '';
+        updateBanner.classList.add('hidden');
+        syncUnskip();
+      }
+    });
+    renderBanner(lastUpdate);
+  }
+
+  function shouldShowUpdate(r) {
+    if (!r || !r.hasUpdate || isSkipped(r)) return false;
+    // "Later"/"close" silences only the version the user actually dismissed;
+    // a genuinely newer release must still be able to show up.
+    if (updateDismissedThisRun && r.latest === updateDismissedFor) return false;
+    return true;
+  }
+
+  function renderBanner(r) {
+    if (!updateBanner) return;
+    if (!shouldShowUpdate(r)) {
+      updateBanner.classList.add('hidden');
+      if (updateChip) updateChip.classList.add('hidden');
+      return;
+    }
+    const cur = esc(String(r.current || ''));
+    const ver = esc(String(r.latest || ''));
+    updateBanner.innerHTML =
+      '<span class="update-banner-dot"></span>' +
+      '<span class="update-banner-text">发现新版本 <b>v' + ver + '</b>（当前 v' + cur + '）· 只提示，不自动下载</span>' +
+      '<button class="update-banner-btn primary" type="button" data-upd-act="open">查看更新</button>' +
+      '<button class="update-banner-btn" type="button" data-upd-act="later">稍后再说</button>' +
+      '<button class="update-banner-btn" type="button" data-upd-act="skip">忽略此版本</button>' +
+      '<button class="update-banner-x" type="button" data-upd-act="close" title="关闭">×</button>';
+    updateBanner.classList.remove('hidden');
+    if (updateChip) updateChip.classList.remove('hidden');
+  }
+
+  function syncUnskip() {
+    if (!updUnskip) return;
+    const s = skippedVersion();
+    updUnskip.classList.toggle('hidden', !s);
+    if (s) updUnskip.textContent = '取消忽略 v' + s;
+  }
+
+  function renderUpdate(r) {
+    lastUpdate = r || null;
+    if (updateStatus) {
+      if (!r || r.error && !r.current) updateStatus.textContent = '暂时无法检查更新（离线？），稍后再试即可。';
+      else if (r.hasUpdate) updateStatus.innerHTML = '发现新版本 <b>v' + esc(r.latest || '') + '</b>（当前 v' + esc(r.current || '') + '）。只提示不强制，可点下方按钮查看。' + (isSkipped(r) ? ' 已忽略此版本的推送。' : '');
+      else updateStatus.textContent = '当前已是最新版本 v' + esc(r.current || '') + '。';
+    }
+    syncUnskip();
+    renderBanner(r);
+  }
+
   async function checkUpdate(force) {
     if (updateStatus) updateStatus.textContent = '检查中...';
-    try { renderUpdate(await ML.updateCheck(force)); }
+    try {
+      // A manual check is the user's own action: clear this-run dismissal so
+      // the result is always visible in the status line (banner still honours
+      // an explicit "skip this version").
+      if (force) { updateDismissedThisRun = false; updateDismissedFor = ''; }
+      renderUpdate(await ML.updateCheck(force));
+    }
     catch (e) { if (updateStatus) updateStatus.textContent = '检查失败：' + e.message; }
   }
   const updBtn = document.getElementById('update-check-btn');
   if (updBtn) updBtn.addEventListener('click', () => checkUpdate(true));
   const updOpen = document.getElementById('update-open-btn');
   if (updOpen) updOpen.addEventListener('click', () => ML.updateOpenPage());
-  if (ML.onUpdateAvailable) {
-    ML.onUpdateAvailable((r) => {
-      renderUpdate(r);
-      showToast('发现新版本 v' + (r.latest || '') + '，可在设置 → 版本与更新 查看');
-    });
-  }
+  if (updUnskip) updUnskip.addEventListener('click', () => {
+    setSkippedVersion('');
+    updateDismissedThisRun = false;
+    updateDismissedFor = '';
+    syncUnskip();
+    renderBanner(lastUpdate);
+    if (updateStatus) checkUpdate(false);
+  });
+  if (ML.onUpdateAvailable) ML.onUpdateAvailable((r) => renderUpdate(r));
+  // Defer until ui-overlay.js has built .ui-top-tools.
+  setTimeout(mountUpdateUI, 0);
+  syncUnskip();
   if (updateStatus) checkUpdate(false);
 
   // --- Feedback ----------------------------------------------------------
@@ -6930,7 +7092,17 @@ async function runToolSearch() {
   const obDone = document.getElementById('onboarding-done');
   if (obDone) obDone.addEventListener('click', finishOnboarding);
   const obSkip = document.getElementById('onboarding-skip');
-  if (obSkip) obSkip.addEventListener('click', finishOnboarding);
+  if (obSkip) {
+    // 2026-12-18: hide the modal on pointerdown too — the first click on × was
+    // reportedly a no-op (focus/animation race). pointerdown closes instantly;
+    // finishOnboarding still persists the setting in the background.
+    obSkip.addEventListener('pointerdown', () => onboardModal.classList.add('hidden'));
+    obSkip.addEventListener('click', finishOnboarding);
+  }
+  // Clicking the backdrop also skips onboarding — one click always dismisses.
+  onboardModal.addEventListener('click', (e) => {
+    if (e.target === onboardModal) finishOnboarding();
+  });
   const obAddFolder = document.getElementById('onboarding-add-folder');
   if (obAddFolder) obAddFolder.addEventListener('click', async () => {
     if (typeof addFolder === 'function') await addFolder();
