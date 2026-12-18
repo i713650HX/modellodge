@@ -3019,3 +3019,113 @@ button.ai-tool:active { transform: translateY(0); }
 .skill-store-cat { font-size: 10px; color: var(--accent); }
 .skill-store-card p { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--text-secondary); flex: 1; }
 .skill-store-card button { align-self: flex-start; }
+
+/* ===== POLISH v27 — WorkBuddy-style compact welcome chips (reversible) =====
+   2026-12-18: user said the 3x2 welcome cards looked bulky; WorkBuddy's
+   welcome uses a single row of small pill chips. This layer turns the six
+   big cards into inline capsules, drops the decorative brand block and the
+   tiny caption lines, and keeps the composer roomy. Scoped to
+   :has(.chat-welcome) so it auto-reverts the moment a conversation starts.
+   Delete this whole block to roll back to POLISH v26.
+   ========================================================================== */
+.chat-main:has(.chat-welcome) .chat-welcome {
+  max-width: 720px !important;
+  margin: auto !important;
+}
+/* Drop the big gradient icon tile — chips carry the visual weight now. */
+.chat-main:has(.chat-welcome) .chat-welcome-icon.welcome-brand { display: none !important; }
+.chat-main:has(.chat-welcome) .welcome-headline {
+  font-size: 26px !important;
+  font-weight: 650 !important;
+  letter-spacing: -.5px !important;
+  margin-bottom: 6px !important;
+}
+.chat-main:has(.chat-welcome) .chat-welcome p {
+  font-size: 12.5px !important;
+  max-width: 520px !important;
+  margin: 0 auto !important;
+  color: var(--text-secondary) !important;
+}
+/* Six cards -> one wrapping row of small capsules. */
+.chat-main:has(.chat-welcome) .chat-welcome-cards {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  justify-content: center !important;
+  align-items: center !important;
+  gap: 8px !important;
+  margin-top: 26px !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card {
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: auto !important;
+  min-width: 0 !important;
+  padding: 7px 14px 7px 8px !important;
+  border-radius: 999px !important;
+  background: var(--hover-bg) !important;
+  border: 1px solid var(--border) !important;
+  box-shadow: none !important;
+  text-align: left !important;
+  transition: background .15s, border-color .15s, transform .15s !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card:hover {
+  background: var(--accent-soft) !important;
+  border-color: var(--accent) !important;
+  transform: translateY(-1px) !important;
+  box-shadow: none !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-icon {
+  width: 20px !important;
+  height: 20px !important;
+  border-radius: 50% !important;
+  background: transparent !important;
+  color: var(--accent) !important;
+  flex: 0 0 auto !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-icon svg {
+  width: 14px !important;
+  height: 14px !important;
+  stroke-width: 2 !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-text { min-width: 0 !important; }
+.chat-main:has(.chat-welcome) .welcome-card-text strong {
+  font-size: 12px !important;
+  font-weight: 550 !important;
+  white-space: nowrap !important;
+  color: var(--text) !important;
+  margin: 0 !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-text small { display: none !important; }
+.chat-main:has(.chat-welcome) .chat-welcome-foot {
+  margin-top: 22px !important;
+  font-size: 11px !important;
+}
+/* Roomier composer, closer to WorkBuddy's single rounded input card. */
+.chat-main:has(.chat-welcome) .composer-card {
+  border-radius: 16px !important;
+  padding: 6px 6px 4px !important;
+}
+
+/* ===== POLISH v27.1 — tighten the chips a touch more (reversible) =========
+   v27 landed the one-row pills; this trims their padding/size so they read as
+   WorkBuddy-style compact chips rather than chunky buttons. Remove this block
+   (or all of v27) to roll back. */
+.chat-main:has(.chat-welcome) .welcome-card {
+  padding: 5px 11px 5px 7px !important;
+  gap: 5px !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-icon {
+  width: 17px !important;
+  height: 17px !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-icon svg {
+  width: 12px !important;
+  height: 12px !important;
+}
+.chat-main:has(.chat-welcome) .welcome-card-text strong {
+  font-size: 11.5px !important;
+}
+.chat-main:has(.chat-welcome) .chat-welcome-cards {
+  gap: 7px !important;
+}
