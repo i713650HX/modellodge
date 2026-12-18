@@ -98,6 +98,7 @@ contextBridge.exposeInMainWorld('api', {
   chatAbort: (reqId) => ipcRenderer.invoke('chat-abort', reqId),
   webSearch: (query) => ipcRenderer.invoke('web-search', query),
   // Rebuilt retrieval/answer pipeline: structured evidence pack + mouth check.
+  decideWeb: (query) => ipcRenderer.invoke('decide-web', query),
   research: (query, opts) => ipcRenderer.invoke('research', query, opts || {}),
   mouthCheck: (answer, evidence, question) => ipcRenderer.invoke('mouth-check', answer, evidence, question),
   chatStartLlama: (modelPath, opts) => ipcRenderer.invoke('chat-start-llama', modelPath, opts),
