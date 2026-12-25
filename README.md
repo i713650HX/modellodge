@@ -76,6 +76,9 @@ Get-FileHash "ModelLodge-Setup-2.7.1.exe" -Algorithm SHA256
 - [使用指南](GUIDE.md)
 - [完整更新日志](CHANGELOG.md)
 - [第三方组件致谢](THIRD_PARTY_NOTICES.md)
-- 请大家多喷喷
 
-应用标识 `com.modellodge.app`，独立标识，跟别的同名软件不是一回事。
+
+应用标识 `com.modellodge.app`，独立标识，跟别的同名软件不是一回事
+
+额外
+此软件有做的不好的地方，请大家多喷喷，多说点问题
