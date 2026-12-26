@@ -1,6 +1,8 @@
 # ModelLodge
 
-[![Version](https://img.shields.io/badge/version-2.7.1-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.7.1) [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE.rtf) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases)
+[![Version](https://img.shields.io/badge/version-2.7.1-3370ff)](https://github.com/i713650HX/modellodge/releases/tag/v2.7.1) [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/i713650HX/modellodge/releases)
+
+简体中文 | [English](README.en.md)
 
 > 唯一官方仓库是 [github.com/i713650HX/modellodge](https://github.com/i713650HX/modellodge)。安装包只认这里 [Releases](https://github.com/i713650HX/modellodge/releases) 的两个文件，下载完按下面的 SHA256 对一遍。别的地方搜到的同名项目跟这个没关系。
 
@@ -71,14 +73,14 @@ Get-FileHash "ModelLodge-Setup-2.7.1.exe" -Algorithm SHA256
 
 **Windows 弹"未知发布者"怎么办？** 个人开发，没买代码签名证书（一年几百到几千，这阶段先不花），所以 SmartScreen 会吓唬你一下。SHA256 对上了就不是病毒，点「更多信息」→「仍要运行」。要是被 Defender 直接拦了，去「Windows 安全中心 → 病毒和威胁防护 → 保护历史记录」里放行。
 
+## 欢迎吐槽
+
+请大家多喷喷。难用、卡顿、看不懂、想骂人，都去 [Issues](https://github.com/i713650HX/modellodge/issues) 或 [Discussions](https://github.com/i713650HX/modellodge/discussions) 说一声。带截图最好，说不清也没关系，我看到会一条条回。
+
 ## 文档
 
 - [使用指南](GUIDE.md)
 - [完整更新日志](CHANGELOG.md)
 - [第三方组件致谢](THIRD_PARTY_NOTICES.md)
 
-
-应用标识 `com.modellodge.app`，独立标识，跟别的同名软件不是一回事
-
-额外
-此软件有做的不好的地方，请大家多喷喷，多说点问题
+应用标识 `com.modellodge.app`，独立标识，跟别的同名软件不是一回事。
